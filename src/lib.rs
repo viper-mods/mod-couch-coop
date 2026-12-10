@@ -48,7 +48,7 @@ use viper_rt::win32::{self, XInputGamepad, XInputState};
 
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.0";
+const MOD_VERSION: &str = "0.1.1";
 
 // Verified GTA VI 1.0.2.1 protagonist model hashes & secondary player ped native.
 const JASON_MODEL: Model = Model::from_hash(0xFBF1_DAE4_1545_B75D);
