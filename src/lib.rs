@@ -1,0 +1,2015 @@
+//! Couch Co-op (`viper_couch_coop` v0.1.0) for GTA VI (VIper):
+//! San Andreas-style shared-screen 2-player local co-op!
+//!
+//! - **Player 1** controls the active protagonist (Jason or Lucia) using primary controls.
+//! - **Player 2** controls the partner protagonist (or companion ped) using a 2nd XInput
+//!   controller (zero-import PEB `LoadLibraryW` -> `XInputGetState`) or optional 2nd-player
+//!   keyboard keys (`I/J/K/L`, `Right Shift`, `U`, `O`, `H`, `P`, `Right Ctrl`).
+//! - **San Andreas-Style Dynamic Shared Camera**: smoothly frames the midpoint between P1 and
+//!   P2 when separated on foot, pulling back proportionally to their distance, and seamlessly
+//!   blends back to GTA VI's native gameplay camera when close together, aiming, or riding in
+//!   the same vehicle.
+//!
+//! ## Default Hotkeys (rebindable in VIper Launcher → Key Bindings or `mods/viper_couch_coop.toml`)
+//! - **Mod Menu**: auto-assigned free `F5`–`F12` key by VIper Launcher
+//! - **`toggle_coop`** (`Alt+C`): Start / Stop Couch Co-op (auto-seeded into `[keys]`)
+//! - **Controller #2 `Start` button**: Drop-in / drop-out on the fly!
+
+#![no_std]
+
+extern crate alloc;
+
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+
+use viper::camera::{look_at, Camera, CameraView};
+use viper::commands::Args;
+use viper::menu::{Event, Menu, MenuHandler, Page, Row};
+use viper::pad::{
+    BTN_A, BTN_B, BTN_LB, BTN_LEFT_THUMB, BTN_RB, BTN_START, BTN_Y,
+};
+use viper::ped_state::{DamageType, DeathState};
+use viper::{
+    Blip, BlipType, Flow, Gait, Game, Key, Mod, Model, Ped, RelationshipGroup, Result, Rotation,
+    ScriptHandle, Seat, TaskId, TaskKind, Vec3, Vehicle, Weapon,
+};
+use viper_rt::bus;
+use viper_rt::command as raw_cmd;
+use viper_rt::config::Config;
+use viper_rt::keys::{read_game_keyboard, KeyState, KeyTable};
+use viper_rt::layout::game as g_layout;
+use viper_rt::math;
+use viper_rt::sys;
+use viper_rt::win32::{self, XInputGamepad, XInputState};
+
+viper::register!(register);
+
+const MOD_VERSION: &str = "0.1.0";
+
+// Verified GTA VI 1.0.2.1 protagonist model hashes & secondary player ped native.
+const JASON_MODEL: Model = Model::from_hash(0xFBF1_DAE4_1545_B75D);
+const LUCIA_MODEL: Model = Model::from_hash(0x6B13_B6B4_3F95_9856);
+const NATIVE_VI_GET_SECONDARY_PLAYER_PED: u64 = 0xDA47_D31E_9BE2_9968;
+
+// Default `[keys]` entry seeded into `mods/viper_couch_coop.toml`.
+const DEFAULT_KEY_TOGGLE_COOP: &str = "Alt+C";
+
+// Virtual-key codes for optional 2nd-player keyboard controls.
+const VK_RSHIFT: usize = 0xA1;
+const VK_RCONTROL: usize = 0xA3;
+
+// XInput deadzones & thresholds (Microsoft XInput standard constants).
+const LEFT_STICK_DEADZONE: i16 = 7_849;
+const RIGHT_STICK_DEADZONE: i16 = 8_689;
+const TRIGGER_THRESHOLD: u8 = 30;
+
+// Full-auto firing pattern hash (`FIRING_PATTERN_FULL_AUTO`).
+const FIRING_PATTERN_FULL_AUTO: u32 = 0xC6EE_6B4C;
+
+// Tick & timing constants.
+const TICK_MS: u64 = 33; // ~30 Hz main co-op control & camera tick
+const NAV_REISSUE_MS: u64 = 120;
+const SHOOT_REISSUE_MS: u64 = 180;
+const MENU_REFRESH_MS: u64 = 350;
+const SPAWN_RETRY_MS: u64 = 400;
+const VEHICLE_BOARD_TIMEOUT_MS: u32 = 15_000;
+const FRIENDLY_FIRE_WINDOW_MS: u32 = 300;
+const CROUCH_DURATION_MS: i32 = 1_400;
+
+// Shared camera tuning constants.
+const CAM_ENGAGE_SEP_M: f32 = 4.5;
+const CAM_DISENGAGE_SEP_M: f32 = 3.2;
+const CAM_MIN_PULLBACK_M: f32 = 6.0;
+const CAM_MAX_PULLBACK_M: f32 = 28.0;
+const CAM_MIN_HEIGHT_M: f32 = 2.2;
+const CAM_MAX_HEIGHT_M: f32 = 13.0;
+const CAM_BASE_FOV: f32 = 54.0;
+const CAM_MAX_FOV: f32 = 68.0;
+const CAM_BLEND_IN_MS: u32 = 400;
+const CAM_BLEND_OUT_MS: u32 = 450;
+
+// P2 aim/movement constants.
+const AIM_YAW_RATE_RAD_S: f32 = 2.6;
+const AIM_PITCH_RATE_RAD_S: f32 = 1.6;
+const AIM_PITCH_LIMIT_RAD: f32 = 0.6;
+const AIM_ASSIST_RADIUS_M: f32 = 35.0;
+const AIM_ASSIST_MIN_DOT: f32 = 0.55; // ~56 deg half-cone
+const MELEE_STRIKE_RADIUS_M: f32 = 3.2;
+const P2_AMMO_GRANT: u32 = 400;
+
+// Tether distance presets (metres).
+const TETHER_PRESETS_M: [f32; 3] = [25.0, 40.0, 60.0];
+const DEFAULT_TETHER_IDX: usize = 1; // 40m
+
+// Menu layout constants.
+const PAGE_MAIN: u32 = 0;
+const ROW_COOP_ACTIVE: usize = 0;
+const ROW_P2_INPUT: usize = 1;
+const ROW_CAMERA_MODE: usize = 2;
+const ROW_HEALTH_MODE: usize = 3;
+const ROW_FRIENDLY_FIRE: usize = 4;
+const ROW_AUTO_BOARD: usize = 5;
+const ROW_TETHER_DIST: usize = 6;
+const ROW_CYCLE_WEAPON: usize = 7;
+const ROW_TELEPORT_P2: usize = 8;
+const ROW_STATUS: usize = 9;
+
+// ---------------------------------------------------------------------------
+// Configuration Enums
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum P2InputMode {
+    Auto,
+    Pad2,
+    Pad3,
+    Pad4,
+    Keyboard,
+}
+
+impl P2InputMode {
+    const ALL: [Self; 5] = [Self::Auto, Self::Pad2, Self::Pad3, Self::Pad4, Self::Keyboard];
+
+    fn from_idx(i: i64) -> Self {
+        match i {
+            1 => Self::Pad2,
+            2 => Self::Pad3,
+            3 => Self::Pad4,
+            4 => Self::Keyboard,
+            _ => Self::Auto,
+        }
+    }
+
+    fn as_idx(self) -> i64 {
+        match self {
+            Self::Auto => 0,
+            Self::Pad2 => 1,
+            Self::Pad3 => 2,
+            Self::Pad4 => 3,
+            Self::Keyboard => 4,
+        }
+    }
+
+    fn next(self) -> Self {
+        let idx = (self.as_idx() as usize + 1) % Self::ALL.len();
+        Self::ALL[idx]
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Pad 2 / Pad 1)",
+            Self::Pad2 => "Controller 2 (Slot 1)",
+            Self::Pad3 => "Controller 3 (Slot 2)",
+            Self::Pad4 => "Controller 4 (Slot 3)",
+            Self::Keyboard => "Keyboard (IJKL)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CameraMode {
+    DynamicShared,
+    FollowP1,
+}
+
+impl CameraMode {
+    fn from_idx(i: i64) -> Self {
+        match i {
+            1 => Self::FollowP1,
+            _ => Self::DynamicShared,
+        }
+    }
+
+    fn as_idx(self) -> i64 {
+        match self {
+            Self::DynamicShared => 0,
+            Self::FollowP1 => 1,
+        }
+    }
+
+    fn toggle(self) -> Self {
+        match self {
+            Self::DynamicShared => Self::FollowP1,
+            Self::FollowP1 => Self::DynamicShared,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::DynamicShared => "Dynamic Shared (SA)",
+            Self::FollowP1 => "Follow P1 (Tether)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HealthMode {
+    AutoRevive,
+    Invincible,
+    Normal,
+}
+
+impl HealthMode {
+    fn from_idx(i: i64) -> Self {
+        match i {
+            1 => Self::Invincible,
+            2 => Self::Normal,
+            _ => Self::AutoRevive,
+        }
+    }
+
+    fn as_idx(self) -> i64 {
+        match self {
+            Self::AutoRevive => 0,
+            Self::Invincible => 1,
+            Self::Normal => 2,
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::AutoRevive => Self::Invincible,
+            Self::Invincible => Self::Normal,
+            Self::Normal => Self::AutoRevive,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::AutoRevive => "Auto-Revive",
+            Self::Invincible => "Invincible",
+            Self::Normal => "Normal",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WeaponSlot {
+    Pistol,
+    Smg,
+    Rifle,
+    Shotgun,
+    Unarmed,
+}
+
+impl WeaponSlot {
+    fn next(self) -> Self {
+        match self {
+            Self::Pistol => Self::Smg,
+            Self::Smg => Self::Rifle,
+            Self::Rifle => Self::Shotgun,
+            Self::Shotgun => Self::Unarmed,
+            Self::Unarmed => Self::Pistol,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pistol => "Pistol",
+            Self::Smg => "SMG",
+            Self::Rifle => "Assault Rifle",
+            Self::Shotgun => "Shotgun",
+            Self::Unarmed => "Unarmed",
+        }
+    }
+
+    fn group_keywords(self) -> &'static [&'static str] {
+        match self {
+            Self::Pistol => &["pistol", "handgun"],
+            Self::Smg => &["smg", "submachine", "machine pistol"],
+            Self::Rifle => &["rifle", "carbine", "assault"],
+            Self::Shotgun => &["shotgun"],
+            Self::Unarmed => &[],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum P2Identity {
+    Lucia,
+    Jason,
+    Companion,
+}
+
+impl P2Identity {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Lucia => "Lucia",
+            Self::Jason => "Jason",
+            Self::Companion => "Partner",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure Input & Math Helpers (host unit-tested)
+// ---------------------------------------------------------------------------
+
+/// Normalized Player 2 input snapshot produced from either XInput or IJKL keyboard.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct P2Controls {
+    connected: bool,
+    source_slot: Option<u32>,
+    /// Left stick / IJKL movement: `x` right (-1..1), `y` forward (-1..1).
+    move_x: f32,
+    move_y: f32,
+    /// Right stick aim: `x` right (-1..1), `y` up (-1..1).
+    aim_x: f32,
+    aim_y: f32,
+    /// Triggers (0..1).
+    lt: f32,
+    rt: f32,
+    /// Held actions.
+    sprint_held: bool,
+    /// Raw digital button mask for edge detection.
+    edge_bits: u16,
+}
+
+// Unified edge-detection bitmask (works for both XInput and Keyboard P2).
+const EDGE_START: u16 = 0x0001;
+const EDGE_VEHICLE: u16 = 0x0002;
+const EDGE_CYCLE_WEAPON: u16 = 0x0004;
+const EDGE_REGROUP: u16 = 0x0008;
+const EDGE_CROUCH_MELEE: u16 = 0x0010;
+
+/// Tracks rising edges of digital buttons across frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct EdgeTracker {
+    prev_bits: u16,
+}
+
+impl EdgeTracker {
+    /// Returns the bitmask of buttons that transitioned from `0` -> `1` on this tick.
+    fn update(&mut self, current_bits: u16) -> u16 {
+        let rising = current_bits & !self.prev_bits;
+        self.prev_bits = current_bits;
+        rising
+    }
+
+    fn reset(&mut self) {
+        self.prev_bits = 0;
+    }
+}
+
+/// Applies radial deadzone to a signed 16-bit stick axis pair and rescales smoothly to `[-1, 1]`.
+fn apply_stick_deadzone(raw_x: i16, raw_y: i16, deadzone: i16) -> (f32, f32) {
+    let fx = (raw_x as f32 / 32767.0).clamp(-1.0, 1.0);
+    let fy = (raw_y as f32 / 32767.0).clamp(-1.0, 1.0);
+    let dz = (deadzone as f32 / 32767.0).clamp(0.0, 0.95);
+    let mag = Vec3::new(fx, fy, 0.0).length();
+    if mag <= dz || !mag.is_finite() {
+        return (0.0, 0.0);
+    }
+    let rescaled = ((mag - dz) / (1.0 - dz)).clamp(0.0, 1.0);
+    let scale = rescaled / mag;
+    (fx * scale, fy * scale)
+}
+
+/// Normalizes an XInput trigger byte (`0..=255`) with deadzone `threshold`.
+fn normalize_trigger(raw: u8, threshold: u8) -> f32 {
+    if raw <= threshold {
+        return 0.0;
+    }
+    let span = (255u16.saturating_sub(threshold as u16)).max(1) as f32;
+    ((raw - threshold) as f32 / span).clamp(0.0, 1.0)
+}
+
+/// Converts an `XInputGamepad` snapshot into normalized [`P2Controls`].
+fn controls_from_xinput(pad: &XInputGamepad, slot: u32) -> P2Controls {
+    let (move_x, move_y) = apply_stick_deadzone(pad.thumb_lx, pad.thumb_ly, LEFT_STICK_DEADZONE);
+    let (aim_x, aim_y) = apply_stick_deadzone(pad.thumb_rx, pad.thumb_ry, RIGHT_STICK_DEADZONE);
+    let lt = normalize_trigger(pad.left_trigger, TRIGGER_THRESHOLD);
+    let rt = normalize_trigger(pad.right_trigger, TRIGGER_THRESHOLD);
+    let sprint_held = (pad.buttons & (BTN_A | BTN_LEFT_THUMB)) != 0;
+
+    let mut edge_bits = 0u16;
+    if (pad.buttons & BTN_START) != 0 {
+        edge_bits |= EDGE_START;
+    }
+    if (pad.buttons & BTN_Y) != 0 {
+        edge_bits |= EDGE_VEHICLE;
+    }
+    if (pad.buttons & BTN_RB) != 0 {
+        edge_bits |= EDGE_CYCLE_WEAPON;
+    }
+    if (pad.buttons & BTN_LB) != 0 {
+        edge_bits |= EDGE_REGROUP;
+    }
+    if (pad.buttons & BTN_B) != 0 {
+        edge_bits |= EDGE_CROUCH_MELEE;
+    }
+
+    P2Controls {
+        connected: true,
+        source_slot: Some(slot),
+        move_x,
+        move_y,
+        aim_x,
+        aim_y,
+        lt,
+        rt,
+        sprint_held,
+        edge_bits,
+    }
+}
+
+/// Converts a game keyboard snapshot into [`P2Controls`] for Keyboard (IJKL) mode.
+fn controls_from_keyboard(kb: &KeyTable) -> P2Controls {
+    let up = kb.is_down(Key::I);
+    let down = kb.is_down(Key::K);
+    let left = kb.is_down(Key::J);
+    let right = kb.is_down(Key::L);
+
+    let mut mx = (if right { 1.0 } else { 0.0 }) - (if left { 1.0 } else { 0.0 });
+    let mut my = (if up { 1.0 } else { 0.0 }) - (if down { 1.0 } else { 0.0 });
+    let len = Vec3::new(mx, my, 0.0).length();
+    if len > 1.0 {
+        mx /= len;
+        my /= len;
+    }
+
+    let rshift = (kb.0[VK_RSHIFT] & g_layout::KEY_DOWN) != 0;
+    let rctrl = (kb.0[VK_RCONTROL] & g_layout::KEY_DOWN) != 0;
+    let shoot = kb.is_down(Key::O);
+
+    let mut edge_bits = 0u16;
+    if kb.is_down(Key::U) {
+        edge_bits |= EDGE_VEHICLE;
+    }
+    if kb.is_down(Key::P) {
+        edge_bits |= EDGE_CYCLE_WEAPON;
+    }
+    if kb.is_down(Key::H) {
+        edge_bits |= EDGE_REGROUP;
+    }
+    if rctrl {
+        edge_bits |= EDGE_CROUCH_MELEE;
+    }
+
+    P2Controls {
+        connected: true,
+        source_slot: None,
+        move_x: mx,
+        move_y: my,
+        aim_x: 0.0,
+        aim_y: 0.0,
+        lt: 0.0,
+        rt: if shoot { 1.0 } else { 0.0 },
+        sprint_held: rshift,
+        edge_bits,
+    }
+}
+
+/// Selects which XInput slot to poll for Player 2 given `mode` and a slot-reader closure.
+fn poll_xinput_slot(
+    mode: P2InputMode,
+    mut read_slot: impl FnMut(u32) -> Option<XInputState>,
+) -> Option<(u32, XInputState)> {
+    match mode {
+        P2InputMode::Auto => {
+            // Prefer dedicated P2 controllers (slots 1, 2, 3), fall back to slot 0 if only 1 pad.
+            for slot in [1u32, 2, 3, 0] {
+                if let Some(st) = read_slot(slot) {
+                    return Some((slot, st));
+                }
+            }
+            None
+        }
+        P2InputMode::Pad2 => read_slot(1).map(|s| (1, s)),
+        P2InputMode::Pad3 => read_slot(2).map(|s| (2, s)),
+        P2InputMode::Pad4 => read_slot(3).map(|s| (3, s)),
+        P2InputMode::Keyboard => None,
+    }
+}
+
+/// Converts camera-relative stick input `(stick_x, stick_y)` and `camera_yaw` (radians, RAGE
+/// convention: 0 = +Y north, CCW positive) into a world-space horizontal movement vector, heading,
+/// and movement [`Gait`].
+///
+/// Returns `None` when stick magnitude is zero.
+fn stick_to_world_move(
+    stick_x: f32,
+    stick_y: f32,
+    camera_yaw: f32,
+    sprint_held: bool,
+) -> Option<(Vec3, f32, Gait)> {
+    let mag = Vec3::new(stick_x, stick_y, 0.0).length().clamp(0.0, 1.0);
+    if mag < 0.05 || !camera_yaw.is_finite() {
+        return None;
+    }
+    let [right, fwd, _] = math::basis(camera_yaw);
+    let raw_dir = right * stick_x + fwd * stick_y;
+    let len = raw_dir.length();
+    if len < 1e-5 {
+        return None;
+    }
+    let unit_dir = raw_dir * (1.0 / len);
+    let world_heading = math::heading_of(unit_dir);
+    let gait = if sprint_held || mag >= 0.88 {
+        Gait::Sprint
+    } else if mag >= 0.45 {
+        Gait::Run
+    } else {
+        Gait::Walk
+    };
+    Some((unit_dir * mag, world_heading, gait))
+}
+
+/// Output of the San Andreas-style shared-screen dynamic camera solver.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SharedCameraFrame {
+    position: Vec3,
+    target: Vec3,
+    rotation: Rotation,
+    fov: f32,
+    separation: f32,
+}
+
+/// Computes the desired San Andreas-style shared-screen camera position, look target, rotation,
+/// and FOV that frames both `p1_pos` and `p2_pos`, smoothly interpolated from the previous frame.
+fn compute_shared_camera(
+    p1_pos: Vec3,
+    p2_pos: Vec3,
+    cam_yaw: f32,
+    prev_pos: Option<Vec3>,
+    prev_target: Option<Vec3>,
+    dt_s: f32,
+) -> SharedCameraFrame {
+    let mid = (p1_pos + p2_pos) * 0.5 + Vec3::new(0.0, 0.0, 1.15);
+    let sep = p1_pos.distance(p2_pos);
+
+    let pullback = (5.5 + sep * 0.85).clamp(CAM_MIN_PULLBACK_M, CAM_MAX_PULLBACK_M);
+    let height = (2.2 + sep * 0.35).clamp(CAM_MIN_HEIGHT_M, CAM_MAX_HEIGHT_M);
+    let fov = (CAM_BASE_FOV + (sep - CAM_ENGAGE_SEP_M).max(0.0) * 0.45)
+        .clamp(CAM_BASE_FOV, CAM_MAX_FOV);
+
+    let fwd = math::forward(cam_yaw);
+    let desired_pos = mid - fwd * pullback + Vec3::new(0.0, 0.0, height);
+
+    let alpha = (dt_s * 6.0).clamp(0.05, 0.45);
+    let pos = match prev_pos {
+        Some(p) if p.is_finite() => p + (desired_pos - p) * alpha,
+        _ => desired_pos,
+    };
+    let target = match prev_target {
+        Some(t) if t.is_finite() => t + (mid - t) * alpha,
+        _ => mid,
+    };
+    let rotation = look_at(pos, target);
+
+    SharedCameraFrame {
+        position: pos,
+        target,
+        rotation,
+        fov,
+        separation: sep,
+    }
+}
+
+/// Hysteresis check for whether the dynamic shared camera should be active.
+fn should_shared_cam_be_active(
+    mode: CameraMode,
+    was_active: bool,
+    separation_m: f32,
+    same_vehicle: bool,
+    p1_aiming: bool,
+    menu_open: bool,
+) -> bool {
+    if mode != CameraMode::DynamicShared || same_vehicle || p1_aiming || menu_open {
+        return false;
+    }
+    if was_active {
+        separation_m >= CAM_DISENGAGE_SEP_M
+    } else {
+        separation_m >= CAM_ENGAGE_SEP_M
+    }
+}
+
+/// Evaluates whether Player 2 has exceeded the tether leash distance and computes a safe
+/// regroup position behind Player 1.
+fn evaluate_tether_regroup(
+    p1_pos: Vec3,
+    p1_heading: f32,
+    p2_pos: Vec3,
+    max_tether_m: f32,
+) -> Option<Vec3> {
+    if !p1_pos.is_finite() || !p2_pos.is_finite() || !max_tether_m.is_finite() {
+        return None;
+    }
+    if p1_pos.distance(p2_pos) <= max_tether_m {
+        return None;
+    }
+    Some(p1_pos - math::forward(p1_heading) * 2.5)
+}
+
+// ---------------------------------------------------------------------------
+// VIper Launcher Key Bindings TOML Seeding
+// ---------------------------------------------------------------------------
+
+/// Seeds `[keys] toggle_coop = "Alt+C"` into `mods/viper_couch_coop.toml` without overwriting
+/// existing user bindings.
+fn seed_missing_keybindings_toml(existing: &str) -> Option<String> {
+    let (mut cfg, _) = Config::parse(existing);
+    if cfg.get("keys.toggle_coop").is_some() {
+        return None;
+    }
+    cfg.set("keys.toggle_coop", DEFAULT_KEY_TOGGLE_COOP);
+    Some(cfg.to_toml())
+}
+
+fn parent_wide_dir(dir: &[u16]) -> Option<Vec<u16>> {
+    let mut len = dir.len();
+    while len > 0 && (dir[len - 1] == b'\\' as u16 || dir[len - 1] == b'/' as u16) {
+        len -= 1;
+    }
+    if len == 0 {
+        return None;
+    }
+    let cut = dir[..len]
+        .iter()
+        .rposition(|&c| c == b'\\' as u16 || c == b'/' as u16)?;
+    Some(dir[..=cut].to_vec())
+}
+
+fn seed_keybindings_in_dir(base_dir: &[u16]) {
+    if base_dir.is_empty() {
+        return;
+    }
+    let mods_dir = sys::WidePath::join(&[base_dir], "mods");
+    if sys::file_attributes(&mods_dir).is_none() {
+        return;
+    }
+    let toml_path = sys::WidePath::join(&[base_dir], "mods\\viper_couch_coop.toml");
+    let existing = sys::read_file(&toml_path, 64 * 1024)
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .unwrap_or_default();
+    if let Some(updated) = seed_missing_keybindings_toml(&existing) {
+        let _ = sys::write_file_atomic(&toml_path, updated.as_bytes());
+    }
+}
+
+fn ensure_launcher_keybindings_seeded() {
+    let dir = sys::exe_dir();
+    if dir.is_empty() {
+        return;
+    }
+    seed_keybindings_in_dir(&dir);
+    if let Some(parent) = parent_wide_dir(&dir) {
+        let parent_dll = sys::WidePath::join(&[&parent], "mods\\viper_couch_coop.dll");
+        if sys::file_attributes(&parent_dll).is_some() {
+            seed_keybindings_in_dir(&parent);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live Co-op State & Engine Helpers
+// ---------------------------------------------------------------------------
+
+struct State {
+    active: bool,
+    input_mode: P2InputMode,
+    camera_mode: CameraMode,
+    health_mode: HealthMode,
+    friendly_fire: bool,
+    auto_board: bool,
+    tether_idx: usize,
+    weapon_slot: WeaponSlot,
+
+    p2_handle: Option<ScriptHandle>,
+    p2_identity: P2Identity,
+    p2_spawned_by_us: bool,
+    p2_blip: Option<Blip>,
+    p2_aim_yaw: f32,
+    p2_aim_pitch: f32,
+    p2_was_moving: bool,
+    p2_last_health: Option<i32>,
+    p2_last_p1_fired_ms: u32,
+    p2_applied_proofs: bool,
+
+    shared_cam: Option<Camera>,
+    shared_cam_active: bool,
+    shared_cam_pos: Option<Vec3>,
+    shared_cam_target: Option<Vec3>,
+    shared_cam_yaw: f32,
+
+    edges: EdgeTracker,
+    last_tick_ms: u64,
+    last_nav_ms: u64,
+    last_shoot_ms: u64,
+    last_spawn_try_ms: u64,
+    last_menu_refresh_ms: u64,
+    last_p2_connected: bool,
+    last_p2_slot: Option<u32>,
+    last_distance_m: f32,
+    tick_task: Option<TaskId>,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            active: false,
+            input_mode: P2InputMode::Auto,
+            camera_mode: CameraMode::DynamicShared,
+            health_mode: HealthMode::AutoRevive,
+            friendly_fire: false,
+            auto_board: true,
+            tether_idx: DEFAULT_TETHER_IDX,
+            weapon_slot: WeaponSlot::Pistol,
+
+            p2_handle: None,
+            p2_identity: P2Identity::Companion,
+            p2_spawned_by_us: false,
+            p2_blip: None,
+            p2_aim_yaw: 0.0,
+            p2_aim_pitch: 0.0,
+            p2_was_moving: false,
+            p2_last_health: None,
+            p2_last_p1_fired_ms: 0,
+            p2_applied_proofs: false,
+
+            shared_cam: None,
+            shared_cam_active: false,
+            shared_cam_pos: None,
+            shared_cam_target: None,
+            shared_cam_yaw: 0.0,
+
+            edges: EdgeTracker::default(),
+            last_tick_ms: 0,
+            last_nav_ms: 0,
+            last_shoot_ms: 0,
+            last_spawn_try_ms: 0,
+            last_menu_refresh_ms: 0,
+            last_p2_connected: false,
+            last_p2_slot: None,
+            last_distance_m: 0.0,
+            tick_task: None,
+        }
+    }
+
+    fn tether_distance(&self) -> f32 {
+        TETHER_PRESETS_M[self.tether_idx.min(TETHER_PRESETS_M.len() - 1)]
+    }
+
+    fn load_settings(&mut self, g: &Game<'_>) {
+        let store = g.store();
+        if let Some(v) = store.get_i64("couch_coop.input_mode") {
+            self.input_mode = P2InputMode::from_idx(v);
+        }
+        if let Some(v) = store.get_i64("couch_coop.camera_mode") {
+            self.camera_mode = CameraMode::from_idx(v);
+        }
+        if let Some(v) = store.get_i64("couch_coop.health_mode") {
+            self.health_mode = HealthMode::from_idx(v);
+        }
+        if let Some(v) = store.get_bool("couch_coop.friendly_fire") {
+            self.friendly_fire = v;
+        }
+        if let Some(v) = store.get_bool("couch_coop.auto_board") {
+            self.auto_board = v;
+        }
+        if let Some(v) = store.get_i64("couch_coop.tether_idx") {
+            if v >= 0 && (v as usize) < TETHER_PRESETS_M.len() {
+                self.tether_idx = v as usize;
+            }
+        }
+    }
+
+    fn save_settings(&self, g: &Game<'_>) {
+        let store = g.store();
+        let _ = store.set("couch_coop.input_mode", self.input_mode.as_idx());
+        let _ = store.set("couch_coop.camera_mode", self.camera_mode.as_idx());
+        let _ = store.set("couch_coop.health_mode", self.health_mode.as_idx());
+        let _ = store.set("couch_coop.friendly_fire", self.friendly_fire);
+        let _ = store.set("couch_coop.auto_board", self.auto_board);
+        let _ = store.set("couch_coop.tether_idx", self.tether_idx as i64);
+    }
+
+    fn status_summary(&self) -> String {
+        let pad_str = match (self.input_mode, self.last_p2_connected, self.last_p2_slot) {
+            (P2InputMode::Keyboard, _, _) => String::from("Keyboard IJKL"),
+            (_, true, Some(slot)) => format!("Pad {} OK", slot + 1),
+            (_, false, _) => String::from("No P2 Pad"),
+            _ => String::from("Ready"),
+        };
+        if !self.active {
+            return format!("{pad_str} · Off");
+        }
+        let p2_str = if self.p2_handle.is_some() {
+            format!("{} ({:.0}m)", self.p2_identity.name(), self.last_distance_m)
+        } else {
+            String::from("Spawning P2...")
+        };
+        format!("{pad_str} · {p2_str}")
+    }
+}
+
+/// Polls Player 2's live input device according to `mode`.
+fn read_p2_controls(mode: P2InputMode) -> P2Controls {
+    if win32::focused_window().is_none() {
+        return P2Controls::default();
+    }
+    match mode {
+        P2InputMode::Keyboard => {
+            let kb = read_game_keyboard();
+            controls_from_keyboard(&kb)
+        }
+        _ => match poll_xinput_slot(mode, win32::xinput_get_state) {
+            Some((slot, st)) => controls_from_xinput(&st.gamepad, slot),
+            None => P2Controls::default(),
+        },
+    }
+}
+
+/// Invokes GTA VI's verified `TASK_CROUCH` command (`0x6794_53DC_5EB4_A040`).
+fn issue_crouch_task(ped: &Ped<'_>, duration_ms: i32) {
+    if let Ok(h) = ped.handle() {
+        let mut a = Args::new();
+        a.handle(h).i32(duration_ms);
+        // SAFETY: `(Handle ped, i32 ms)` matches verified `TASK_CROUCH` layout.
+        unsafe { raw_cmd::call(&g_layout::TASK_CROUCH, &a, 0) };
+    }
+}
+
+/// Finds an existing story partner protagonist (Lucia / Jason) near Player 1.
+fn find_existing_partner<'g>(g: &'g Game<'g>) -> Option<(Ped<'g>, P2Identity)> {
+    let me = g.player().ok()?;
+    let my_addr = me.entity().address();
+    let my_pos = me.position().ok()?;
+    let my_model = me.model().ok();
+
+    let identity_of = |ped: &Ped<'_>| -> P2Identity {
+        match ped.model().ok() {
+            Some(m) if m == LUCIA_MODEL => P2Identity::Lucia,
+            Some(m) if m == JASON_MODEL => P2Identity::Jason,
+            _ => P2Identity::Companion,
+        }
+    };
+
+    // 1. Official secondary protagonist native.
+    if let Some(res) =
+        unsafe { g.call_by_hash(NATIVE_VI_GET_SECONDARY_PLAYER_PED, &Args::new(), 2) }
+    {
+        let h = res.handle();
+        if let Ok(ent) = g.entity_from_handle(h) {
+            if let Some(ped) = ent.as_ped() {
+                if ped.entity().address() != my_addr && ped.is_alive() {
+                    if let Ok(pos) = ped.position() {
+                        if my_pos.distance(pos) <= 120.0 {
+                            return Some((ped, identity_of(&ped)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Opposite protagonist model in the nearby ped pool.
+    let preferred = match my_model {
+        Some(m) if m == JASON_MODEL => Some(LUCIA_MODEL),
+        Some(m) if m == LUCIA_MODEL => Some(JASON_MODEL),
+        _ => None,
+    };
+    let nearby = g.nearby_peds(100.0).ok()?;
+    for ped in nearby {
+        if ped.entity().address() == my_addr || !ped.is_alive() {
+            continue;
+        }
+        let m = ped.model().ok();
+        let matched = match preferred {
+            Some(pref) => m == Some(pref),
+            None => m == Some(LUCIA_MODEL) || m == Some(JASON_MODEL),
+        };
+        if matched {
+            return Some((ped, identity_of(&ped)));
+        }
+    }
+
+    None
+}
+
+/// Ensures Player 2's ped exists (reusing story partner or spawning opposite protagonist),
+/// applies relationship group / blip / initial loadout, and returns the live `Ped`.
+fn ensure_p2_ped<'g>(g: &'g Game<'g>, st: &mut State, now_ms: u64) -> Option<Ped<'g>> {
+    if let Some(h) = st.p2_handle {
+        if let Some(p) = g.ped_from_handle(h) {
+            if p.is_alive() {
+                return Some(p);
+            }
+        }
+        // Handle became invalid; clean up stale blip and re-acquire.
+        if let Some(b) = st.p2_blip.take() {
+            let _ = g.remove_blip(b);
+        }
+        st.p2_handle = None;
+        st.p2_spawned_by_us = false;
+    }
+
+    if now_ms.saturating_sub(st.last_spawn_try_ms) < SPAWN_RETRY_MS {
+        return None;
+    }
+    st.last_spawn_try_ms = now_ms;
+
+    // 1. Try reusing the live story partner first.
+    if let Some((partner, id)) = find_existing_partner(g) {
+        if let Ok(h) = partner.handle() {
+            setup_p2_ped(g, st, &partner, h, id, false);
+            return Some(partner);
+        }
+    }
+
+    // 2. Otherwise spawn the opposite protagonist (or safe fallback model) next to P1.
+    let me = g.player().ok()?;
+    let my_pos = me.position().ok()?;
+    let my_heading = me.heading().unwrap_or(0.0);
+    let my_model = me.model().ok();
+
+    let (desired_model, desired_id) = match my_model {
+        Some(m) if m == JASON_MODEL => (LUCIA_MODEL, P2Identity::Lucia),
+        Some(m) if m == LUCIA_MODEL => (JASON_MODEL, P2Identity::Jason),
+        Some(m) => (m, P2Identity::Companion),
+        None => return None,
+    };
+
+    let spawn_pos = my_pos + math::forward(my_heading + core::f32::consts::FRAC_PI_2) * 2.0;
+    match g.spawn_ped(desired_model, spawn_pos, my_heading) {
+        Ok(ped) => {
+            if let Ok(h) = ped.handle() {
+                setup_p2_ped(g, st, &ped, h, desired_id, true);
+                return Some(ped);
+            }
+            let _ = ped.entity().delete();
+            None
+        }
+        Err(viper::Error::ModelStreaming) => {
+            // Model is streaming asynchronously; we will retry on the next SPAWN_RETRY_MS tick.
+            None
+        }
+        Err(_) => {
+            // Fallback to P1's own already-loaded model if opposite protagonist isn't available.
+            if let Some(fallback) = my_model.filter(|&m| m != desired_model) {
+                if let Ok(ped) = g.spawn_ped(fallback, spawn_pos, my_heading) {
+                    if let Ok(h) = ped.handle() {
+                        setup_p2_ped(g, st, &ped, h, P2Identity::Companion, true);
+                        return Some(ped);
+                    }
+                    let _ = ped.entity().delete();
+                }
+            }
+            None
+        }
+    }
+}
+
+fn setup_p2_ped(
+    g: &Game<'_>,
+    st: &mut State,
+    ped: &Ped<'_>,
+    handle: ScriptHandle,
+    identity: P2Identity,
+    spawned_by_us: bool,
+) {
+    let _ = ped.set_relationship_group(RelationshipGroup::PLAYER);
+    let _ = ped.clear_tasks();
+    let _ = ped.set_accuracy(75);
+    apply_p2_health_mode(ped, st.health_mode, st.friendly_fire);
+    st.p2_applied_proofs = st.health_mode == HealthMode::Invincible;
+
+    if let Some(old_blip) = st.p2_blip.take() {
+        let _ = g.remove_blip(old_blip);
+    }
+    if let Ok(blip) = g.add_blip_on_ped(BlipType::FRIENDLY, ped) {
+        let _ = g.set_blip_style(blip, BlipType::BLUE, true);
+        let _ = g.set_blip_name(blip, "Player 2");
+        st.p2_blip = Some(blip);
+    }
+
+    st.p2_handle = Some(handle);
+    st.p2_identity = identity;
+    st.p2_spawned_by_us = spawned_by_us;
+    st.p2_aim_yaw = ped.heading().unwrap_or(0.0);
+    st.p2_aim_pitch = 0.0;
+    st.p2_was_moving = false;
+    st.p2_last_health = ped.health().ok();
+
+    equip_p2_weapon_slot(g, ped, st.weapon_slot, false);
+    viper::log!(
+        "couch-coop: P2 ready ({}, spawned={})",
+        identity.name(),
+        spawned_by_us
+    );
+}
+
+fn apply_p2_health_mode(ped: &Ped<'_>, mode: HealthMode, friendly_fire: bool) {
+    match mode {
+        HealthMode::Invincible => {
+            for dt in DamageType::all() {
+                let _ = ped.set_proof(dt, true);
+            }
+        }
+        HealthMode::AutoRevive | HealthMode::Normal => {
+            for dt in DamageType::all() {
+                let _ = ped.set_proof(dt, false);
+            }
+            // When Friendly Fire is Off, prevent accidental vehicle-ramming kills from P1.
+            if !friendly_fire {
+                let _ = ped.set_proof(DamageType::VEHICLE, true);
+            }
+        }
+    }
+}
+
+/// Picks a verified weapon from the game's live weapon catalog for `slot`.
+fn find_weapon_for_slot(g: &Game<'_>, slot: WeaponSlot) -> Option<Weapon> {
+    let keywords = slot.group_keywords();
+    if keywords.is_empty() {
+        return None;
+    }
+    let list = g.weapons();
+    for kw in keywords {
+        if let Some(w) = list.iter().find(|m| {
+            m.group.to_ascii_lowercase().contains(kw) || m.name.to_ascii_lowercase().contains(kw)
+        }) {
+            return Some(w.weapon);
+        }
+    }
+    list.first().map(|m| m.weapon)
+}
+
+fn equip_p2_weapon_slot(g: &Game<'_>, ped: &Ped<'_>, slot: WeaponSlot, notify: bool) {
+    match slot {
+        WeaponSlot::Unarmed => {
+            let _ = ped.holster_weapon();
+            if notify {
+                let _ = g.notify("P2 Weapon: Unarmed");
+            }
+        }
+        _ => {
+            if let Some(w) = find_weapon_for_slot(g, slot) {
+                let _ = g.give_weapon(ped, w, P2_AMMO_GRANT);
+                let _ = ped.select_weapon(w);
+                if notify {
+                    let _ = g.notify(&format!("P2 Weapon: {}", slot.label()));
+                }
+            } else if notify {
+                let _ = g.notify("P2 Weapon: None available");
+            }
+        }
+    }
+}
+
+/// Finds the first free seat in `veh` for Player 2 (preferring passenger seats when P1 is driving,
+/// or driver seat if P1 is a passenger and the driver seat is free).
+fn pick_seat_for_p2(veh: &Vehicle<'_>, prefer_passenger: bool) -> Option<Seat> {
+    let max_pass = veh.passenger_seats().unwrap_or(0).min(15) as u8;
+    if !prefer_passenger && veh.is_seat_free(Seat::Driver).unwrap_or(false) {
+        return Some(Seat::Driver);
+    }
+    for i in 0..max_pass {
+        let seat = Seat::Passenger(i);
+        if veh.is_seat_free(seat).unwrap_or(false) {
+            return Some(seat);
+        }
+    }
+    if prefer_passenger && veh.is_seat_free(Seat::Driver).unwrap_or(false) {
+        return Some(Seat::Driver);
+    }
+    None
+}
+
+/// Handles P2 pressing the Enter/Exit Vehicle button (`Y` / `Triangle` / `U`).
+fn handle_p2_vehicle_toggle(g: &Game<'_>, p1: &Ped<'_>, p2: &Ped<'_>) {
+    if let Ok(Some(cur_veh)) = p2.vehicle() {
+        let _ = p2.leave_vehicle(&cur_veh);
+        return;
+    }
+
+    // Prefer P1's vehicle if P1 is inside one.
+    if let Ok(Some(p1_veh)) = p1.vehicle() {
+        let p1_is_driver = p1_veh
+            .driver()
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.entity().address() == p1.entity().address());
+        if let Some(seat) = pick_seat_for_p2(&p1_veh, p1_is_driver) {
+            let _ = p2.enter_vehicle(&p1_veh, seat, Gait::Sprint, Some(VEHICLE_BOARD_TIMEOUT_MS));
+            return;
+        }
+    }
+
+    // Otherwise try nearest vehicle within 8m of P2.
+    if let Ok(p2_pos) = p2.position() {
+        if let Ok(vehs) = g.entities_near(viper::EntityKind::Vehicle, p2_pos, 8.0) {
+            for ent in vehs {
+                if let Some(veh) = ent.as_vehicle() {
+                    if let Some(seat) = pick_seat_for_p2(&veh, false) {
+                        let _ = p2.enter_vehicle(
+                            &veh,
+                            seat,
+                            Gait::Sprint,
+                            Some(VEHICLE_BOARD_TIMEOUT_MS),
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Teleports / regroups Player 2 safely next to Player 1 (or into P1's vehicle if P1 is driving).
+fn teleport_p2_to_p1(g: &Game<'_>, p1: &Ped<'_>, p2: &Ped<'_>, notify: bool) {
+    let _ = p2.clear_tasks();
+    if let Ok(Some(p1_veh)) = p1.vehicle() {
+        let p1_is_driver = p1_veh
+            .driver()
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.entity().address() == p1.entity().address());
+        if let Some(seat) = pick_seat_for_p2(&p1_veh, p1_is_driver) {
+            if p2.put_in_vehicle(&p1_veh, seat).is_ok() {
+                if notify {
+                    let _ = g.notify("P2 boarded your vehicle.");
+                }
+                return;
+            }
+        }
+    }
+
+    if let (Ok(p1_pos), Ok(p1_heading)) = (p1.position(), p1.heading()) {
+        let dest = p1_pos - math::forward(p1_heading) * 2.2;
+        let _ = p2.leave_any_vehicle(0, true);
+        let _ = p2.teleport(dest);
+        let _ = p2.set_heading(p1_heading);
+        if notify {
+            let _ = g.notify("P2 regrouped to Player 1.");
+        }
+    }
+}
+
+/// Finds the best hostile/targetable ped in front of P2 within `AIM_ASSIST_RADIUS_M`.
+fn find_aim_assist_target<'g>(
+    g: &'g Game<'g>,
+    p1_addr: usize,
+    p2: &Ped<'g>,
+    aim_yaw: f32,
+) -> Option<(Ped<'g>, Vec3)> {
+    let p2_pos = p2.position().ok()?;
+    let p2_addr = p2.entity().address();
+    let aim_fwd = math::forward(aim_yaw);
+
+    let mut best: Option<(f32, Ped<'g>, Vec3)> = None;
+    for ped in g.peds_near(p2_pos, AIM_ASSIST_RADIUS_M) {
+        let addr = ped.entity().address();
+        if addr == p1_addr || addr == p2_addr || !ped.is_alive() {
+            continue;
+        }
+        if ped.death_state().map(|d| d.is_dead()).unwrap_or(true) {
+            continue;
+        }
+        let Ok(pos) = ped.position() else { continue };
+        let to = pos - p2_pos;
+        let dist = to.length();
+        if dist < 0.8 {
+            continue;
+        }
+        let dir = Vec3::new(to.x, to.y, 0.0);
+        let flat_len = dir.length();
+        if flat_len < 1e-4 {
+            continue;
+        }
+        let dot = (dir * (1.0 / flat_len)).dot(aim_fwd);
+        if dot < AIM_ASSIST_MIN_DOT {
+            continue;
+        }
+        // Score favors closer targets more aligned with P2's aim direction.
+        let score = dist - dot * 12.0;
+        if best.as_ref().is_none_or(|(b_score, _, _)| score < *b_score) {
+            best = Some((score, ped, pos + Vec3::new(0.0, 0.0, 0.9)));
+        }
+    }
+    best.map(|(_, ped, aim_pos)| (ped, aim_pos))
+}
+
+/// Releases the dynamic shared camera back to GTA VI's native gameplay camera.
+fn release_shared_camera(g: &Game<'_>, st: &mut State, blend_ms: u32) {
+    if st.shared_cam_active {
+        let _ = g.stop_rendering_cameras(blend_ms);
+        st.shared_cam_active = false;
+    }
+    if let Some(cam) = st.shared_cam.take() {
+        cam.destroy();
+    }
+    st.shared_cam_pos = None;
+    st.shared_cam_target = None;
+}
+
+/// Updates the San Andreas-style shared-screen dynamic camera.
+fn update_shared_camera(
+    g: &Game<'_>,
+    st: &mut State,
+    p1_pos: Vec3,
+    p2_pos: Vec3,
+    same_vehicle: bool,
+    menu_open: bool,
+    dt_s: f32,
+) {
+    let sep = p1_pos.distance(p2_pos);
+    let p1_aiming = g.is_aiming();
+    let want_active = should_shared_cam_be_active(
+        st.camera_mode,
+        st.shared_cam_active,
+        sep,
+        same_vehicle,
+        p1_aiming,
+        menu_open,
+    );
+
+    if !want_active {
+        if st.shared_cam_active || st.shared_cam.is_some() {
+            release_shared_camera(g, st, CAM_BLEND_OUT_MS);
+        }
+        return;
+    }
+
+    if !st.shared_cam_active {
+        let gp = g.gameplay_camera();
+        st.shared_cam_yaw = gp.rotation.yaw;
+        st.shared_cam_pos = Some(gp.position);
+        st.shared_cam_target = Some((p1_pos + p2_pos) * 0.5 + Vec3::new(0.0, 0.0, 1.15));
+    }
+
+    let frame = compute_shared_camera(
+        p1_pos,
+        p2_pos,
+        st.shared_cam_yaw,
+        st.shared_cam_pos,
+        st.shared_cam_target,
+        dt_s,
+    );
+    st.shared_cam_pos = Some(frame.position);
+    st.shared_cam_target = Some(frame.target);
+
+    let view = CameraView {
+        position: frame.position,
+        rotation: frame.rotation,
+        fov: frame.fov,
+    };
+
+    if let Some(cam) = st.shared_cam {
+        if cam.exists() {
+            let _ = cam.set_view(view);
+            if !st.shared_cam_active {
+                if g.render_cameras(&cam, CAM_BLEND_IN_MS).is_ok() {
+                    st.shared_cam_active = true;
+                }
+            }
+            return;
+        }
+        st.shared_cam = None;
+    }
+
+    if let Ok(cam) = g.create_camera(view.position, view.rotation, view.fov) {
+        if g.render_cameras(&cam, CAM_BLEND_IN_MS).is_ok() {
+            st.shared_cam = Some(cam);
+            st.shared_cam_active = true;
+        } else {
+            cam.destroy();
+        }
+    }
+}
+
+/// Starts Couch Co-op mode.
+fn start_coop(g: &Game<'_>, st: &mut State) -> Result<()> {
+    if st.active {
+        return Ok(());
+    }
+    st.active = true;
+    st.last_spawn_try_ms = 0;
+    st.p2_was_moving = false;
+    let now = g.now_ms();
+    let _ = ensure_p2_ped(g, st, now);
+    let _ = g.notify("Couch Co-op active! Player 2 joined.");
+    viper::log!("couch-coop: started (input={:?}, cam={:?})", st.input_mode, st.camera_mode);
+    Ok(())
+}
+
+/// Stops Couch Co-op mode and cleans up scripted cam, blips, and spawned P2 ped.
+fn stop_coop(g: &Game<'_>, st: &mut State, silent: bool, instant_cam: bool) {
+    st.active = false;
+    release_shared_camera(g, st, if instant_cam { 0 } else { CAM_BLEND_OUT_MS });
+
+    if let Some(b) = st.p2_blip.take() {
+        let _ = g.remove_blip(b);
+    }
+
+    if let Some(h) = st.p2_handle.take() {
+        if let Some(p2) = g.ped_from_handle(h) {
+            if st.p2_spawned_by_us {
+                let _ = p2.entity().delete();
+            } else {
+                // Story partner: restore normal proofs and hand back to default AI cleanly.
+                for dt in DamageType::all() {
+                    let _ = p2.set_proof(dt, false);
+                }
+                let _ = p2.clear_tasks();
+            }
+        }
+    }
+    st.p2_spawned_by_us = false;
+    st.p2_was_moving = false;
+    st.p2_last_health = None;
+    st.last_distance_m = 0.0;
+
+    if !silent {
+        let _ = g.notify("Couch Co-op stopped.");
+    }
+    viper::log!("couch-coop: stopped");
+}
+
+/// Main 30 Hz co-op tick: polls P2 input, handles drop-in/drop-out, drives P2 movement/combat/
+/// vehicles/health/tether, and updates the San Andreas shared camera.
+fn coop_tick(g: &Game<'_>, st: &mut State) -> Result<()> {
+    let now_ms = g.now_ms();
+    let dt_s = if st.last_tick_ms == 0 {
+        TICK_MS as f32 / 1000.0
+    } else {
+        (now_ms.saturating_sub(st.last_tick_ms) as f32 / 1000.0).clamp(0.01, 0.25)
+    };
+    st.last_tick_ms = now_ms;
+
+    let menu_open = bus::any_menu_blocking(now_ms);
+    let controls = read_p2_controls(st.input_mode);
+    st.last_p2_connected = controls.connected;
+    st.last_p2_slot = controls.source_slot;
+
+    // Update rising edges (only when no mod menu is open so Start/buttons don't clash).
+    let rising = if menu_open {
+        st.edges.update(controls.edge_bits);
+        0
+    } else {
+        st.edges.update(controls.edge_bits)
+    };
+
+    // Controller #2 `Start` button toggles co-op drop-in / drop-out on the fly!
+    if (rising & EDGE_START) != 0 {
+        if st.active {
+            stop_coop(g, st, false, false);
+        } else {
+            let _ = start_coop(g, st);
+        }
+        return Ok(());
+    }
+
+    if !st.active {
+        return Ok(());
+    }
+
+    let Ok(p1) = g.player() else {
+        return Ok(());
+    };
+    let Ok(p1_pos) = p1.position() else {
+        return Ok(());
+    };
+    let p1_addr = p1.entity().address();
+    let p1_heading = p1.heading().unwrap_or(0.0);
+
+    let Some(p2) = ensure_p2_ped(g, st, now_ms) else {
+        return Ok(());
+    };
+    let Ok(p2_pos) = p2.position() else {
+        return Ok(());
+    };
+
+    let dist = p1_pos.distance(p2_pos);
+    st.last_distance_m = dist;
+
+    // 1. P2 Health Mode & Friendly Fire protection.
+    match st.health_mode {
+        HealthMode::Invincible => {
+            if !st.p2_applied_proofs {
+                apply_p2_health_mode(&p2, st.health_mode, st.friendly_fire);
+                st.p2_applied_proofs = true;
+            }
+            if let (Ok(hp), Ok(max_hp)) = (p2.health(), p2.max_health()) {
+                if hp < max_hp {
+                    let _ = p2.set_health(max_hp);
+                }
+            }
+        }
+        HealthMode::AutoRevive => {
+            if let Ok(ds) = p2.death_state() {
+                if ds.is_dead() {
+                    if p2.resurrect().is_ok() {
+                        if let Ok(max_hp) = p2.max_health() {
+                            let _ = p2.set_health(max_hp);
+                        }
+                        let _ = g.notify("Player 2 revived!");
+                    }
+                } else if ds == DeathState::Downed {
+                    if let Ok(max_hp) = p2.max_health() {
+                        let _ = p2.set_health(max_hp);
+                    }
+                }
+            }
+        }
+        HealthMode::Normal => {}
+    }
+
+    // Friendly Fire = Off: restore P2 health if P1 just fired and P2 immediately lost health.
+    if !st.friendly_fire && st.health_mode != HealthMode::Invincible {
+        let p1_fired = p1.last_fired_ms().unwrap_or(0);
+        let cur_hp = p2.health().ok();
+        if let (Some(prev), Some(cur)) = (st.p2_last_health, cur_hp) {
+            if cur < prev && p1_fired != 0 && p1_fired != st.p2_last_p1_fired_ms {
+                let _ = p2.set_health(prev);
+            } else if cur < prev
+                && p1_fired != 0
+                && p1_fired.saturating_sub(st.p2_last_p1_fired_ms) <= FRIENDLY_FIRE_WINDOW_MS
+            {
+                let _ = p2.set_health(prev);
+            }
+        }
+        st.p2_last_health = p2.health().ok();
+        st.p2_last_p1_fired_ms = p1_fired;
+    }
+
+    // 2. Vehicle sharing & Auto-Board.
+    let p1_veh = p1.vehicle().ok().flatten();
+    let p2_veh = p2.vehicle().ok().flatten();
+    let same_vehicle = match (&p1_veh, &p2_veh) {
+        (Some(a), Some(b)) => a.entity().address() == b.entity().address(),
+        _ => false,
+    };
+
+    if st.auto_board {
+        match (&p1_veh, &p2_veh) {
+            (Some(v1), None) => {
+                if dist > 16.0 {
+                    // P1 drove ahead: warp P2 into passenger seat so P2 isn't stranded.
+                    if let Some(seat) = pick_seat_for_p2(v1, true) {
+                        let _ = p2.put_in_vehicle(v1, seat);
+                    }
+                } else {
+                    let entering = p2
+                        .task_of(TaskKind::ENTER_VEHICLE)
+                        .map(|t| t.status(g).is_active())
+                        .unwrap_or(false);
+                    if !entering {
+                        if let Some(seat) = pick_seat_for_p2(v1, true) {
+                            let _ = p2.enter_vehicle(
+                                v1,
+                                seat,
+                                Gait::Sprint,
+                                Some(VEHICLE_BOARD_TIMEOUT_MS),
+                            );
+                        }
+                    }
+                }
+            }
+            (None, Some(v2)) => {
+                // If P1 exited and P2 is a passenger (not driving), exit with P1.
+                let p2_is_driver = v2
+                    .driver()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|d| d.entity().address() == p2.entity().address());
+                if !p2_is_driver {
+                    let leaving = p2
+                        .task_of(TaskKind::LEAVE_VEHICLE)
+                        .map(|t| t.status(g).is_active())
+                        .unwrap_or(false);
+                    if !leaving {
+                        let _ = p2.leave_vehicle(v2);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Tether leash check (keeps P2 within configured radius).
+    if evaluate_tether_regroup(p1_pos, p1_heading, p2_pos, st.tether_distance()).is_some() {
+        teleport_p2_to_p1(g, &p1, &p2, false);
+    }
+
+    // 4. Shared-screen camera update.
+    update_shared_camera(g, st, p1_pos, p2_pos, same_vehicle, menu_open, dt_s);
+
+    // Pause P2 gameplay actions while any VIper mod menu is open.
+    if menu_open || !controls.connected {
+        return Ok(());
+    }
+
+    // 5. Discrete P2 button actions.
+    if (rising & EDGE_REGROUP) != 0 {
+        teleport_p2_to_p1(g, &p1, &p2, true);
+        return Ok(());
+    }
+    if (rising & EDGE_VEHICLE) != 0 {
+        handle_p2_vehicle_toggle(g, &p1, &p2);
+        return Ok(());
+    }
+    if (rising & EDGE_CYCLE_WEAPON) != 0 {
+        st.weapon_slot = st.weapon_slot.next();
+        equip_p2_weapon_slot(g, &p2, st.weapon_slot, true);
+    }
+    if (rising & EDGE_CROUCH_MELEE) != 0 && p2_veh.is_none() {
+        // Melee strike if a nearby non-P1 ped is within melee reach; otherwise crouch.
+        let melee_target = g
+            .peds_near(p2_pos, MELEE_STRIKE_RADIUS_M)
+            .into_iter()
+            .find(|cand| {
+                let a = cand.entity().address();
+                a != p1_addr && a != p2.entity().address() && cand.is_alive()
+            });
+        if let Some(target) = melee_target {
+            let _ = p2.fight(&target);
+        } else {
+            issue_crouch_task(&p2, CROUCH_DURATION_MS);
+        }
+    }
+
+    // 6. P2 Aiming (Right Stick + LT aim-assist).
+    let cam_yaw = if st.shared_cam_active {
+        st.shared_cam_yaw
+    } else {
+        g.rendered_camera().rotation.yaw
+    };
+
+    if controls.aim_x.abs() > 0.01 || controls.aim_y.abs() > 0.01 {
+        st.p2_aim_yaw = math::wrap_angle(st.p2_aim_yaw - controls.aim_x * AIM_YAW_RATE_RAD_S * dt_s);
+        st.p2_aim_pitch = (st.p2_aim_pitch + controls.aim_y * AIM_PITCH_RATE_RAD_S * dt_s)
+            .clamp(-AIM_PITCH_LIMIT_RAD, AIM_PITCH_LIMIT_RAD);
+    }
+
+    let aim_assist = if controls.lt > 0.25 || controls.rt > 0.25 {
+        find_aim_assist_target(g, p1_addr, &p2, st.p2_aim_yaw)
+    } else {
+        None
+    };
+
+    if let Some((_, lock_pos)) = &aim_assist {
+        let rot = look_at(p2_pos + Vec3::new(0.0, 0.0, 1.2), *lock_pos);
+        st.p2_aim_yaw = rot.yaw;
+        st.p2_aim_pitch = rot.pitch.clamp(-AIM_PITCH_LIMIT_RAD, AIM_PITCH_LIMIT_RAD);
+    }
+
+    // 7. P2 Shooting / Attacking (`RT` / `R2` / `O`) — works both on foot and as vehicle drive-by!
+    if controls.rt > 0.25 && now_ms.saturating_sub(st.last_shoot_ms) >= SHOOT_REISSUE_MS {
+        st.last_shoot_ms = now_ms;
+        if st.weapon_slot == WeaponSlot::Unarmed && p2_veh.is_none() {
+            if let Some((target, _)) = aim_assist {
+                let _ = p2.fight(&target);
+            }
+        } else {
+            let aim_target = match aim_assist {
+                Some((_, pos)) => pos,
+                None => {
+                    let dir = math::look_direction(Rotation {
+                        pitch: st.p2_aim_pitch,
+                        roll: 0.0,
+                        yaw: st.p2_aim_yaw,
+                    });
+                    p2_pos + Vec3::new(0.0, 0.0, 1.25) + dir * 25.0
+                }
+            };
+            let _ = p2.shoot_at_coord(aim_target, Some(280), FIRING_PATTERN_FULL_AUTO, true);
+        }
+    }
+
+    // 8. P2 On-Foot Locomotion (Left Stick / IJKL relative to shared/rendered camera).
+    if p2_veh.is_none() {
+        if let Some((world_vec, move_heading, gait)) =
+            stick_to_world_move(controls.move_x, controls.move_y, cam_yaw, controls.sprint_held)
+        {
+            if controls.aim_x.abs() <= 0.05 && controls.lt <= 0.25 {
+                st.p2_aim_yaw = move_heading;
+            }
+            if now_ms.saturating_sub(st.last_nav_ms) >= NAV_REISSUE_MS || !st.p2_was_moving {
+                st.last_nav_ms = now_ms;
+                let lookahead = match gait {
+                    Gait::Sprint => 6.5,
+                    Gait::Run => 4.8,
+                    _ => 3.2,
+                };
+                let target = p2_pos + world_vec * lookahead;
+                let _ = p2.go_to(target, gait);
+            }
+            st.p2_was_moving = true;
+        } else {
+            if st.p2_was_moving {
+                st.p2_was_moving = false;
+                let _ = p2.stand_still(Some(600));
+            }
+            if controls.aim_x.abs() > 0.05 || controls.lt > 0.25 {
+                let _ = p2.set_heading(st.p2_aim_yaw);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Standardized Mod Menu (`m.mod_menu(...)`)
+// ---------------------------------------------------------------------------
+
+struct CoopMenu {
+    state: Rc<RefCell<State>>,
+}
+
+impl CoopMenu {
+    fn new(state: Rc<RefCell<State>>) -> Self {
+        Self { state }
+    }
+
+    fn build_rows(st: &State) -> Vec<Row> {
+        vec![
+            Row::toggle("Couch Co-op", st.active)
+                .description("Start or stop 2-player local co-op (also Alt+C or P2 Start button)."),
+            Row::action("P2 Input")
+                .detail(st.input_mode.label())
+                .description("Select Controller #2–#4 via XInput, Auto, or Keyboard (IJKL + U/O/H/P)."),
+            Row::action("Camera Mode")
+                .detail(st.camera_mode.label())
+                .description("Dynamic Shared frames both players San Andreas-style; Follow P1 keeps native cam."),
+            Row::action("P2 Health")
+                .detail(st.health_mode.label())
+                .description("Auto-Revive resurrects P2 when downed/dead; Invincible grants full damage immunity."),
+            Row::toggle("Friendly Fire", st.friendly_fire)
+                .description("Off protects P1 and P2 from hurting each other."),
+            Row::toggle("Auto-Board P1 Vehicle", st.auto_board)
+                .description("Automatically have P2 enter/exit your vehicle when you get in or out."),
+            Row::action("Max Tether Distance")
+                .detail(format!("{:.0} m", st.tether_distance()))
+                .description("Maximum separation before P2 automatically regroups next to Player 1."),
+            Row::action("Cycle P2 Weapon")
+                .detail(st.weapon_slot.label())
+                .description("Cycle Player 2's weapon loadout (also RB / R1 on Controller #2 or P on Keyboard)."),
+            Row::action("Teleport P2 to P1")
+                .detail("Regroup")
+                .description("Instantly bring Player 2 next to you or into your vehicle (also LB / L1 or H)."),
+            Row::action("Status")
+                .detail(st.status_summary())
+                .description("Live Player 2 input connection, character, and separation distance."),
+        ]
+    }
+
+    fn refresh(menu: &mut Menu, st: &State) {
+        if let Some(page) = menu.page_mut() {
+            if page.id == PAGE_MAIN {
+                let sel = page.selected();
+                page.set_rows(Self::build_rows(st));
+                page.select(sel);
+            }
+        }
+    }
+}
+
+impl MenuHandler for CoopMenu {
+    fn open(&mut self, _g: &Game) -> Result<Page> {
+        let st = self.state.borrow();
+        Ok(Page::new(
+            PAGE_MAIN,
+            format!("Couch Co-op v{MOD_VERSION}"),
+            Self::build_rows(&st),
+        ))
+    }
+
+    fn event(&mut self, g: &Game, menu: &mut Menu, event: Event) -> Result<()> {
+        match event {
+            Event::Toggled { page: PAGE_MAIN, row, on } => {
+                let mut st = self.state.borrow_mut();
+                match row {
+                    ROW_COOP_ACTIVE => {
+                        if on {
+                            start_coop(g, &mut st)?;
+                        } else {
+                            stop_coop(g, &mut st, false, false);
+                        }
+                    }
+                    ROW_FRIENDLY_FIRE => {
+                        st.friendly_fire = on;
+                        if let Some(h) = st.p2_handle {
+                            if let Some(p2) = g.ped_from_handle(h) {
+                                apply_p2_health_mode(&p2, st.health_mode, st.friendly_fire);
+                            }
+                        }
+                        st.save_settings(g);
+                    }
+                    ROW_AUTO_BOARD => {
+                        st.auto_board = on;
+                        st.save_settings(g);
+                    }
+                    _ => {}
+                }
+                Self::refresh(menu, &st);
+            }
+            Event::Selected { page: PAGE_MAIN, row } => {
+                let mut st = self.state.borrow_mut();
+                match row {
+                    ROW_P2_INPUT => {
+                        st.input_mode = st.input_mode.next();
+                        st.edges.reset();
+                        st.save_settings(g);
+                    }
+                    ROW_CAMERA_MODE => {
+                        st.camera_mode = st.camera_mode.toggle();
+                        if st.camera_mode == CameraMode::FollowP1 {
+                            release_shared_camera(g, &mut st, CAM_BLEND_OUT_MS);
+                        }
+                        st.save_settings(g);
+                    }
+                    ROW_HEALTH_MODE => {
+                        st.health_mode = st.health_mode.next();
+                        st.p2_applied_proofs = false;
+                        if let Some(h) = st.p2_handle {
+                            if let Some(p2) = g.ped_from_handle(h) {
+                                apply_p2_health_mode(&p2, st.health_mode, st.friendly_fire);
+                                st.p2_applied_proofs = st.health_mode == HealthMode::Invincible;
+                            }
+                        }
+                        st.save_settings(g);
+                    }
+                    ROW_TETHER_DIST => {
+                        st.tether_idx = (st.tether_idx + 1) % TETHER_PRESETS_M.len();
+                        st.save_settings(g);
+                    }
+                    ROW_CYCLE_WEAPON => {
+                        st.weapon_slot = st.weapon_slot.next();
+                        if let Some(h) = st.p2_handle {
+                            if let Some(p2) = g.ped_from_handle(h) {
+                                equip_p2_weapon_slot(g, &p2, st.weapon_slot, true);
+                            }
+                        }
+                    }
+                    ROW_TELEPORT_P2 => {
+                        if let (Ok(p1), Some(h)) = (g.player(), st.p2_handle) {
+                            if let Some(p2) = g.ped_from_handle(h) {
+                                teleport_p2_to_p1(g, &p1, &p2, true);
+                            }
+                        } else if !st.active {
+                            let _ = g.notify("Start Couch Co-op first.");
+                        }
+                    }
+                    ROW_STATUS => {}
+                    _ => {}
+                }
+                Self::refresh(menu, &st);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn tick(&mut self, g: &Game, menu: &mut Menu) {
+        let mut st = self.state.borrow_mut();
+        let now = g.now_ms();
+        if now.saturating_sub(st.last_menu_refresh_ms) >= MENU_REFRESH_MS {
+            st.last_menu_refresh_ms = now;
+            Self::refresh(menu, &st);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mod Registration
+// ---------------------------------------------------------------------------
+
+fn register(m: &mut Mod) {
+    let state = Rc::new(RefCell::new(State::new()));
+
+    // Standardized Mod Menu (VIper Launcher auto-assigns a free F5-F12 key).
+    m.mod_menu(CoopMenu::new(state.clone()));
+
+    // Toggle Co-op action (unbound in code; `Alt+C` auto-seeded into `mods/viper_couch_coop.toml`).
+    let st_toggle = state.clone();
+    m.action("toggle_coop", Key::None, move |g| {
+        let mut st = st_toggle.borrow_mut();
+        if st.active {
+            stop_coop(g, &mut st, false, false);
+            Ok(())
+        } else {
+            start_coop(g, &mut st)
+        }
+    });
+
+    // Startup: seed TOML keybind, load persisted settings, and start 30 Hz poll/control loop.
+    let st_start = state.clone();
+    m.on_start(move |g| {
+        ensure_launcher_keybindings_seeded();
+        {
+            let mut st = st_start.borrow_mut();
+            st.load_settings(g);
+            if let Some(old) = st.tick_task.take() {
+                g.cancel(old);
+            }
+        }
+        let st_loop = st_start.clone();
+        let task = g.every(TICK_MS, move |g| {
+            let mut st = st_loop.borrow_mut();
+            let _ = coop_tick(g, &mut st);
+            Ok(Flow::Continue)
+        });
+        st_start.borrow_mut().tick_task = Some(task);
+        viper::log!("couch-coop v{MOD_VERSION} ready");
+        Ok(())
+    });
+
+    // Hot-reload / shutdown cleanup: release cam, remove blip, delete spawned P2 ped.
+    m.on_unload(move |g| {
+        let mut st = state.borrow_mut();
+        if let Some(task) = st.tick_task.take() {
+            g.cancel(task);
+        }
+        stop_coop(g, &mut st, true, true);
+        Ok(())
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Host Unit Tests (`cargo test --lib --target aarch64-apple-darwin`)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::f32::consts::{FRAC_PI_2, PI};
+
+    fn approx(a: f32, b: f32, eps: f32) -> bool {
+        (a - b).abs() <= eps
+    }
+
+    #[test]
+    fn shared_camera_midpoint_pullback_and_smoothing() {
+        let p1 = Vec3::new(0.0, 0.0, 10.0);
+        let p2 = Vec3::new(10.0, 0.0, 10.0); // 10m apart
+
+        let frame = compute_shared_camera(p1, p2, 0.0, None, None, 0.033);
+        // Midpoint is (5, 0, 11.15)
+        assert!(approx(frame.target.x, 5.0, 1e-4));
+        assert!(approx(frame.target.y, 0.0, 1e-4));
+        assert!(approx(frame.target.z, 11.15, 1e-4));
+        assert!(approx(frame.separation, 10.0, 1e-4));
+
+        // Facing north (yaw = 0 -> fwd = (0, 1, 0)), camera should sit south of midpoint (-Y) and elevated (+Z).
+        let expected_pullback = (5.5f32 + 10.0 * 0.85).clamp(CAM_MIN_PULLBACK_M, CAM_MAX_PULLBACK_M);
+        let expected_height = (2.2f32 + 10.0 * 0.35).clamp(CAM_MIN_HEIGHT_M, CAM_MAX_HEIGHT_M);
+        assert!(approx(frame.position.x, 5.0, 1e-4));
+        assert!(approx(frame.position.y, -expected_pullback, 1e-4));
+        assert!(approx(frame.position.z, 11.15 + expected_height, 1e-4));
+        assert!(frame.fov > CAM_BASE_FOV && frame.fov <= CAM_MAX_FOV);
+
+        // Extreme separation clamps cleanly to CAM_MAX_PULLBACK_M / CAM_MAX_HEIGHT_M / CAM_MAX_FOV.
+        let far = compute_shared_camera(p1, Vec3::new(200.0, 0.0, 10.0), 0.0, None, None, 0.033);
+        assert!(approx(far.position.y, -CAM_MAX_PULLBACK_M, 1e-4));
+        assert!(approx(far.position.z, 11.15 + CAM_MAX_HEIGHT_M, 1e-4));
+        assert!(approx(far.fov, CAM_MAX_FOV, 1e-4));
+
+        // Smoothing moves partway from prev_pos toward new desired_pos.
+        let next = compute_shared_camera(
+            Vec3::new(0.0, 10.0, 10.0),
+            Vec3::new(10.0, 10.0, 10.0),
+            0.0,
+            Some(frame.position),
+            Some(frame.target),
+            0.033,
+        );
+        assert!(next.target.y > frame.target.y && next.target.y < 10.0);
+    }
+
+    #[test]
+    fn shared_camera_hysteresis_and_overrides() {
+        // Off -> engages only at >= CAM_ENGAGE_SEP_M
+        assert!(!should_shared_cam_be_active(CameraMode::DynamicShared, false, 4.0, false, false, false));
+        assert!(should_shared_cam_be_active(CameraMode::DynamicShared, false, 5.0, false, false, false));
+        // On -> stays active down to CAM_DISENGAGE_SEP_M
+        assert!(should_shared_cam_be_active(CameraMode::DynamicShared, true, 3.5, false, false, false));
+        assert!(!should_shared_cam_be_active(CameraMode::DynamicShared, true, 2.8, false, false, false));
+        // Disengages in same vehicle, while P1 aims, in FollowP1 mode, or when menu is open.
+        assert!(!should_shared_cam_be_active(CameraMode::DynamicShared, true, 12.0, true, false, false));
+        assert!(!should_shared_cam_be_active(CameraMode::DynamicShared, true, 12.0, false, true, false));
+        assert!(!should_shared_cam_be_active(CameraMode::DynamicShared, true, 12.0, false, false, true));
+        assert!(!should_shared_cam_be_active(CameraMode::FollowP1, false, 20.0, false, false, false));
+    }
+
+    #[test]
+    fn stick_to_world_move_conversion_and_gaits() {
+        // Zero stick -> None
+        assert!(stick_to_world_move(0.0, 0.0, 0.0, false).is_none());
+
+        // Camera facing north (yaw = 0): push stick up -> +Y north (heading 0)
+        let (v, h, gait) = stick_to_world_move(0.0, 0.3, 0.0, false).unwrap();
+        assert!(approx(v.x, 0.0, 1e-4) && approx(v.y, 0.3, 1e-4));
+        assert!(approx(h, 0.0, 1e-4));
+        assert_eq!(gait, Gait::Walk);
+
+        // Moderate stick -> Run; sprint_held overrides to Sprint
+        let (_, _, gait_run) = stick_to_world_move(0.0, 0.65, 0.0, false).unwrap();
+        assert_eq!(gait_run, Gait::Run);
+        let (_, _, gait_sprint) = stick_to_world_move(0.0, 0.3, 0.0, true).unwrap();
+        assert_eq!(gait_sprint, Gait::Sprint);
+
+        // Camera facing west (yaw = +PI/2): stick up -> west (-X), stick right -> north (+Y)
+        let (v_fwd, h_fwd, _) = stick_to_world_move(0.0, 1.0, FRAC_PI_2, false).unwrap();
+        assert!(approx(v_fwd.x, -1.0, 1e-4) && approx(v_fwd.y, 0.0, 1e-4));
+        assert!(approx(h_fwd, FRAC_PI_2, 1e-4));
+
+        let (v_right, h_right, _) = stick_to_world_move(1.0, 0.0, FRAC_PI_2, false).unwrap();
+        assert!(approx(v_right.x, 0.0, 1e-4) && approx(v_right.y, 1.0, 1e-4));
+        assert!(approx(h_right, 0.0, 1e-4));
+    }
+
+    #[test]
+    fn tether_leash_clamping() {
+        let p1 = Vec3::new(10.0, 20.0, 5.0);
+        // Within 40m -> no regroup
+        assert!(evaluate_tether_regroup(p1, 0.0, Vec3::new(10.0, 50.0, 5.0), 40.0).is_none());
+        // Beyond 40m -> regroups 2.5m behind P1 (P1 facing north -> y - 2.5)
+        let dest = evaluate_tether_regroup(p1, 0.0, Vec3::new(10.0, 70.0, 5.0), 40.0).unwrap();
+        assert!(approx(dest.x, 10.0, 1e-4));
+        assert!(approx(dest.y, 17.5, 1e-4));
+        assert!(approx(dest.z, 5.0, 1e-4));
+
+        // P1 facing south (PI) -> behind is +Y
+        let dest_south = evaluate_tether_regroup(p1, PI, Vec3::new(100.0, 20.0, 5.0), 25.0).unwrap();
+        assert!(approx(dest_south.x, 10.0, 1e-3));
+        assert!(approx(dest_south.y, 22.5, 1e-3));
+    }
+
+    #[test]
+    fn xinput_deadzone_triggers_and_edge_detection() {
+        // Inside deadzone -> (0, 0)
+        assert_eq!(apply_stick_deadzone(5000, -4000, LEFT_STICK_DEADZONE), (0.0, 0.0));
+        // Full deflection -> (1, 0)
+        let (x, y) = apply_stick_deadzone(32767, 0, LEFT_STICK_DEADZONE);
+        assert!(approx(x, 1.0, 1e-3) && approx(y, 0.0, 1e-4));
+        // Triggers
+        assert_eq!(normalize_trigger(0, TRIGGER_THRESHOLD), 0.0);
+        assert_eq!(normalize_trigger(TRIGGER_THRESHOLD, TRIGGER_THRESHOLD), 0.0);
+        assert!(approx(normalize_trigger(255, TRIGGER_THRESHOLD), 1.0, 1e-4));
+
+        // XInput gamepad mapping + edge tracker
+        let pad = XInputGamepad {
+            buttons: BTN_START | BTN_Y | BTN_RB | BTN_A,
+            left_trigger: 0,
+            right_trigger: 255,
+            thumb_lx: 0,
+            thumb_ly: 32767,
+            thumb_rx: 0,
+            thumb_ry: 0,
+        };
+        let c = controls_from_xinput(&pad, 1);
+        assert!(c.connected && c.source_slot == Some(1));
+        assert!(c.sprint_held);
+        assert!(approx(c.rt, 1.0, 1e-4));
+        assert!(approx(c.move_y, 1.0, 1e-3));
+
+        let mut tracker = EdgeTracker::default();
+        let r1 = tracker.update(c.edge_bits);
+        assert_eq!(r1, EDGE_START | EDGE_VEHICLE | EDGE_CYCLE_WEAPON);
+        // Holding same buttons emits no new rising edges
+        assert_eq!(tracker.update(c.edge_bits), 0);
+        // Release Start, press LB -> only EDGE_REGROUP fires
+        let next_bits = (c.edge_bits & !EDGE_START) | EDGE_REGROUP;
+        assert_eq!(tracker.update(next_bits), EDGE_REGROUP);
+    }
+
+    #[test]
+    fn auto_slot_prefers_pad2_then_falls_back_to_pad1() {
+        let dummy = XInputState::default();
+        // Both Pad 1 (0) and Pad 2 (1) connected -> picks Pad 2 (1)
+        let got = poll_xinput_slot(P2InputMode::Auto, |s| (s == 0 || s == 1).then_some(dummy));
+        assert_eq!(got.map(|(s, _)| s), Some(1));
+        // Only Pad 1 (0) connected -> falls back to Pad 1 (0)
+        let got = poll_xinput_slot(P2InputMode::Auto, |s| (s == 0).then_some(dummy));
+        assert_eq!(got.map(|(s, _)| s), Some(0));
+        // Explicit Pad 3 (2) ignores Pad 2 (1)
+        let got = poll_xinput_slot(P2InputMode::Pad3, |s| (s == 1).then_some(dummy));
+        assert!(got.is_none());
+    }
+
+    #[test]
+    fn toml_keybind_seeding_preserves_user_rebinds() {
+        // Empty config gets seeded with Alt+C
+        let seeded = seed_missing_keybindings_toml("").expect("should seed");
+        let (cfg, _) = Config::parse(&seeded);
+        assert_eq!(cfg.get("keys.toggle_coop"), Some("Alt+C"));
+
+        // Existing user rebind is NEVER overwritten
+        let user_toml = "[keys]\nmenu = \"F7\"\ntoggle_coop = \"Ctrl+K\"\n";
+        assert!(seed_missing_keybindings_toml(user_toml).is_none());
+
+        // Existing menu binding without toggle_coop gets toggle_coop added while keeping menu
+        let partial = "[keys]\nmenu = \"F7\"\n";
+        let updated = seed_missing_keybindings_toml(partial).expect("should seed missing key");
+        let (cfg2, _) = Config::parse(&updated);
+        assert_eq!(cfg2.get("keys.menu"), Some("F7"));
+        assert_eq!(cfg2.get("keys.toggle_coop"), Some("Alt+C"));
+    }
+}
