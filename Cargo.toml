@@ -1,7 +1,7 @@
 [package]
 name = "viper-couch-coop"
 description = "San Andreas-style shared-screen 2-player local co-op for GTA VI: control Player 2 (partner protagonist or companion) with a 2nd controller via XInput or optional IJKL keyboard controls, featuring a dynamic shared camera, vehicle sharing, weapon cycling, and tether regrouping."
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
@@ -13,8 +13,8 @@ name = "viper_couch_coop"
 crate-type = ["cdylib"]
 
 [dependencies]
-viper = { git = "https://github.com/viper-community/viper", rev = "9d713180032fe0e8c0526cc70cae094373c81bb5" }
-viper-rt = { git = "https://github.com/viper-community/viper", rev = "9d713180032fe0e8c0526cc70cae094373c81bb5" }
+viper = { git = "https://github.com/viper-community/viper", rev = "8711262fd0f5dbda36cbc002e8b427cdc264e93d" }
+viper-rt = { git = "https://github.com/viper-community/viper", rev = "8711262fd0f5dbda36cbc002e8b427cdc264e93d" }
 
 [profile.dev]
 panic = "abort"
