@@ -35,7 +35,7 @@ use viper::pad::{
 };
 use viper::ped_state::{DamageType, DeathState};
 use viper::{
-    Blip, BlipType, Flow, Gait, Game, Key, Mod, Model, Ped, RelationshipGroup, Result, Rotation,
+    Blip, BlipType, Flow, Gait, Game, GunTask, Key, Mod, Model, Ped, RelationshipGroup, Result, Rotation,
     DrivingStyle, ScriptHandle, Seat, Task, TaskId, TaskKind, Vec3, Vehicle, Weapon,
 };
 use viper_rt::bus;
@@ -85,10 +85,10 @@ const MOVE_REISSUE_ANGLE_RAD: f32 = 0.21; // ~12 degrees
 const MOVE_REFRESH_MS: u64 = 1_500;
 const IDLE_REASSERT_MS: u64 = 300;
 
-// Fire orders: `SET_PED_SHOOTS_AT_COORD` steers a gun task the ped already has; the game's command
-// that gives one (0xA94632D29D2D6E90) never started on Player 2 in testing, and re-giving a gun task
-// that never starts drains a game pool, so the mod doesn't use it. Orders are sent while RT is
-// held, some time apart.
+// Aim and fire on foot: LT/RT hold a gun task on Player 2 through VIper's `Ped::aim_at` (which
+// gives it directly and never re-gives one that didn't start); RT fires a round through
+// `Ped::fire_round_at` every FIRE_REISSUE_MS. From a vehicle (drive-by) the plain shoot order is
+// kept.
 const FIRE_ORDER_MS: u32 = 250;
 const FIRE_REISSUE_MS: u64 = 180;
 const AIM_DISTANCE_M: f32 = 25.0;
@@ -846,6 +846,10 @@ struct State {
     melee_until_ms: u64,
     melee_rearm: bool,
     fire_orders: u32,
+    /// Player 2 holds a gun task (LT/RT on foot); dropped with `stop_aiming` on release.
+    gun_held: bool,
+    /// The last `aim_at`/`fire_at` answer, for the diag line.
+    gun_state: &'static str,
     /// When Player 2's left stick went idle (auto-boarding waits for it).
     stick_idle_since_ms: u64,
     /// Player 2 driving: last order's time and steering, and whether it is under way.
@@ -906,6 +910,8 @@ impl State {
             melee_until_ms: 0,
             melee_rearm: false,
             fire_orders: 0,
+            gun_held: false,
+            gun_state: "-",
             stick_idle_since_ms: 0,
             drive_ms: 0,
             drive_steer: 0.0,
@@ -1526,11 +1532,15 @@ fn stop_coop(g: &Game<'_>, st: &mut State, silent: bool, instant_cam: bool) {
                 for dt in DamageType::all() {
                     let _ = p2.set_proof(dt, false);
                 }
+                // `clear_tasks` leaves a directly given gun task.
+                let _ = p2.stop_aiming();
                 let _ = p2.clear_tasks();
             }
         }
     }
     st.p2_spawned_by_us = false;
+    st.gun_held = false;
+    st.gun_state = "-";
     st.reset_drive();
     st.p2_last_health = None;
     st.last_distance_m = 0.0;
@@ -1832,10 +1842,55 @@ fn coop_tick(g: &Game<'_>, st: &mut State) -> Result<()> {
     // 9. Aim and fire (on foot or as a drive-by): while RT is held, fire orders at the aim point.
     let aiming = on_foot && wants_aim;
     let firing = armed && controls.rt > 0.25;
-    if firing && now_ms.saturating_sub(st.fire_ms) >= FIRE_REISSUE_MS {
-        st.fire_ms = now_ms;
-        let _ = p2.shoot_at_coord(aim_point, Some(FIRE_ORDER_MS), FIRING_PATTERN_FULL_AUTO, true);
-        st.fire_orders = st.fire_orders.wrapping_add(1);
+    if aiming {
+        if !st.gun_held {
+            st.gun_held = true;
+            // The gun task takes the script task slot: no walk orders while aiming.
+            st.move_order = None;
+            st.fire_ms = 0;
+        }
+        // The gun task holds the aim pose; rounds go straight through the weapon (the game's AI
+        // gun task aims for a scripted ped but doesn't pull the trigger).
+        let r = p2.aim_at(aim_point);
+        if firing && r == Ok(GunTask::Ready) && now_ms.saturating_sub(st.fire_ms) >= FIRE_REISSUE_MS {
+            match p2.fire_round_at(aim_point) {
+                Ok(true) => {
+                    st.fire_ms = now_ms;
+                    st.fire_orders = st.fire_orders.wrapping_add(1);
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    st.fire_ms = now_ms;
+                    if st.test_input {
+                        viper::log!("couch-coop: P2 round not fired: {e}");
+                    }
+                }
+            }
+        }
+        let r = Some(r);
+        if let Some(r) = r {
+            let state = match r {
+                Ok(GunTask::Ready) => "ready",
+                Ok(GunTask::Starting) => "starting",
+                Ok(GunTask::Waiting) => "waiting",
+                Err(_) => "refused",
+            };
+            if st.test_input && state != st.gun_state {
+                viper::log!("couch-coop: P2 gun task {} -> {state} ({r:?})", st.gun_state);
+            }
+            st.gun_state = state;
+        }
+    } else {
+        if st.gun_held {
+            st.gun_held = false;
+            st.gun_state = "-";
+            let _ = p2.stop_aiming();
+        }
+        if firing && now_ms.saturating_sub(st.fire_ms) >= FIRE_REISSUE_MS {
+            st.fire_ms = now_ms;
+            let _ = p2.shoot_at_coord(aim_point, Some(FIRE_ORDER_MS), FIRING_PATTERN_FULL_AUTO, true);
+            st.fire_orders = st.fire_orders.wrapping_add(1);
+        }
     }
 
     // 10. P2 On-Foot Locomotion (Left Stick / IJKL relative to shared/rendered camera).
@@ -1852,6 +1907,10 @@ fn coop_tick(g: &Game<'_>, st: &mut State) -> Result<()> {
                 drive_p2_vehicle(st, &p2, v, &controls, now_ms);
             }
         }
+        return Ok(());
+    }
+    if aiming {
+        // Standing while the gun task aims (it turns the ped to the target itself).
         return Ok(());
     }
     if let Some((_, move_heading, gait)) =
@@ -2032,7 +2091,7 @@ fn log_p2_diag(g: &Game<'_>, st: &mut State, p2: &Ped<'_>, p2_pos: Vec3, c: &P2C
     let weapon = p2.weapon_in_hand().ok().flatten().map(|w| w.hash()).unwrap_or(0);
     let fired = p2.last_fired_ms().unwrap_or(0);
     viper::log!(
-        "couch-coop: diag ticks={} pos=({:.2},{:.2},{:.2}) speed={:.2} heading={:.1} stick=({:.2},{:.2}) lt={:.2} rt={:.2} goto={} still={} fight={} order={} melee={} weapon={:#x} last_fired={} fire_orders={} hp={}",
+        "couch-coop: diag ticks={} pos=({:.2},{:.2},{:.2}) speed={:.2} heading={:.1} stick=({:.2},{:.2}) lt={:.2} rt={:.2} goto={} still={} fight={} order={} melee={} weapon={:#x} last_fired={} fire_orders={} gun={} gun_task={} hp={}",
         st.ticks,
         p2_pos.x,
         p2_pos.y,
@@ -2051,6 +2110,8 @@ fn log_p2_diag(g: &Game<'_>, st: &mut State, p2: &Ped<'_>, p2_pos: Vec3, c: &P2C
         weapon,
         fired,
         st.fire_orders,
+        st.gun_state,
+        p2.has_gun_task().unwrap_or(false),
         p2.health().unwrap_or(-1),
     );
     st.ticks = 0;

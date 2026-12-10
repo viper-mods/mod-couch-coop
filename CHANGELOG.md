@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.1.4
+
+- **Player 2 can aim and shoot.** Hold LT to aim: Player 2 raises their gun and turns to the
+  target (aim assist picks the nearest person in front). Hold RT to fire. Before, Player 2 never
+  fired because the game wouldn't give the character a working gun task; VIper now has a proper
+  way to do that (VIper 17163315).
+- Player 2 stands still while aiming and walks again when you let go of LT/RT.
+- Shooting from a car (drive-by) is unchanged.
+- Same keys and settings as before.
+
 ## v0.1.3
 
 - **Player 2 responds right away and keeps moving.** The mod now reads the second controller on
