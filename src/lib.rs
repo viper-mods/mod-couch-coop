@@ -1,4 +1,4 @@
-//! Couch Co-op (`viper_couch_coop` v0.1.0) for GTA VI (VIper):
+//! Couch Co-op (`viper_couch_coop`) for GTA VI (VIper):
 //! San Andreas-style shared-screen 2-player local co-op!
 //!
 //! - **Player 1** controls the active protagonist (Jason or Lucia) using primary controls.
@@ -30,12 +30,13 @@ use viper::camera::{look_at, Camera, CameraView};
 use viper::commands::Args;
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
 use viper::pad::{
-    BTN_A, BTN_B, BTN_LB, BTN_LEFT_THUMB, BTN_RB, BTN_START, BTN_Y,
+    BTN_A, BTN_B, BTN_BACK, BTN_LB, BTN_LEFT_THUMB, BTN_RB, BTN_RIGHT_THUMB, BTN_START, BTN_X,
+    BTN_Y,
 };
 use viper::ped_state::{DamageType, DeathState};
 use viper::{
     Blip, BlipType, Flow, Gait, Game, Key, Mod, Model, Ped, RelationshipGroup, Result, Rotation,
-    ScriptHandle, Seat, TaskId, TaskKind, Vec3, Vehicle, Weapon,
+    DrivingStyle, ScriptHandle, Seat, Task, TaskId, TaskKind, Vec3, Vehicle, Weapon,
 };
 use viper_rt::bus;
 use viper_rt::command as raw_cmd;
@@ -48,7 +49,7 @@ use viper_rt::win32::{self, XInputGamepad, XInputState};
 
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.2";
+const MOD_VERSION: &str = "0.1.3";
 
 // Verified GTA VI 1.0.2.1 protagonist model hashes & secondary player ped native.
 const JASON_MODEL: Model = Model::from_hash(0xFBF1_DAE4_1545_B75D);
@@ -70,10 +71,49 @@ const TRIGGER_THRESHOLD: u8 = 30;
 // Full-auto firing pattern hash (`FIRING_PATTERN_FULL_AUTO`).
 const FIRING_PATTERN_FULL_AUTO: u32 = 0xC6EE_6B4C;
 
-// Tick & timing constants.
-const TICK_MS: u64 = 33; // ~30 Hz main co-op control & camera tick
-const NAV_REISSUE_MS: u64 = 120;
-const SHOOT_REISSUE_MS: u64 = 180;
+// Tick & timing constants. The control tick runs on every VIper hook call (the scheduler's
+// fastest rate), so Player 2's stick is read and applied as often as the game lets a mod run.
+const TICK_MS: u64 = 1;
+
+// Player 2 movement orders. A go-to order is kept running while the stick points the same way
+// (re-giving it every few frames restarts the path request and the start animation, which made
+// P2 stutter and stand still between orders); it is replaced only when the direction or gait
+// changes, when P2 gets close to the point, or when something else took the ped over.
+const MOVE_LOOKAHEAD_M: f32 = 12.0;
+const MOVE_REISSUE_LEFT_M: f32 = 5.0;
+const MOVE_REISSUE_ANGLE_RAD: f32 = 0.21; // ~12 degrees
+const MOVE_REFRESH_MS: u64 = 1_500;
+const IDLE_REASSERT_MS: u64 = 300;
+
+// Fire orders: `SET_PED_SHOOTS_AT_COORD` steers a gun task the ped already has; the game's command
+// that gives one (0xA94632D29D2D6E90) never started on Player 2 in testing, and re-giving a gun task
+// that never starts drains a game pool, so the mod doesn't use it. Orders are sent while RT is
+// held, some time apart.
+const FIRE_ORDER_MS: u32 = 250;
+const FIRE_REISSUE_MS: u64 = 180;
+const AIM_DISTANCE_M: f32 = 25.0;
+
+// Melee: a short fight order against the ped in front, then control comes back to the stick.
+const MELEE_WINDOW_MS: u64 = 1_800;
+const MELEE_STICK_CANCEL_MS: u64 = 350;
+const MELEE_CONE_MIN_DOT: f32 = 0.35;
+
+// Player 2 driving their own vehicle: RT drives towards a point ahead, steered by the left stick;
+// letting go of RT stops. The order is re-given when the steering changes or now and then.
+const DRIVE_AHEAD_M: f32 = 30.0;
+const DRIVE_MAX_STEER_RAD: f32 = 0.9;
+const DRIVE_MIN_SPEED: f32 = 6.0;
+const DRIVE_MAX_SPEED: f32 = 38.0;
+const DRIVE_REISSUE_MS: u64 = 600;
+const DRIVE_STEER_STEP: f32 = 0.15;
+
+// A pad that stops answering for this long counts as gone (a wireless pad drops single reads).
+const PAD_LOST_GRACE_MS: u64 = 600;
+
+// Off-by-default test hook (`[mod] p2_test_input = true`): `mods\viper_couch_coop.p2pad` holds
+// the virtual Player 2 pad (see `parse_test_pad`), re-read this often.
+const TEST_PAD_READ_MS: u64 = 100;
+const TEST_DIAG_MS: u64 = 500;
 const MENU_REFRESH_MS: u64 = 350;
 const SPAWN_RETRY_MS: u64 = 400;
 const VEHICLE_BOARD_TIMEOUT_MS: u32 = 15_000;
@@ -465,12 +505,27 @@ fn controls_from_keyboard(kb: &KeyTable) -> P2Controls {
 }
 
 /// Selects which XInput slot to poll for Player 2 given `mode` and a slot-reader closure.
+///
+/// In `Auto`, `sticky` is the slot Player 2 used last: it is kept for as long as it answers, and
+/// while it is missing (`sticky_lost` true, inside the grace time) nothing else is picked. Before,
+/// every read scanned slots 1, 2, 3, 0 afresh, so one dropped read of Player 2's pad switched to
+/// slot 0, Player 1's own pad, for that frame: Player 2's character copied Player 1's stick.
 fn poll_xinput_slot(
     mode: P2InputMode,
+    sticky: Option<u32>,
+    sticky_lost: bool,
     mut read_slot: impl FnMut(u32) -> Option<XInputState>,
 ) -> Option<(u32, XInputState)> {
     match mode {
         P2InputMode::Auto => {
+            if let Some(slot) = sticky {
+                if let Some(st) = read_slot(slot) {
+                    return Some((slot, st));
+                }
+                if !sticky_lost {
+                    return None;
+                }
+            }
             // Prefer dedicated P2 controllers (slots 1, 2, 3), fall back to slot 0 if only 1 pad.
             for slot in [1u32, 2, 3, 0] {
                 if let Some(st) = read_slot(slot) {
@@ -484,6 +539,74 @@ fn poll_xinput_slot(
         P2InputMode::Pad4 => read_slot(3).map(|s| (3, s)),
         P2InputMode::Keyboard => None,
     }
+}
+
+/// Parses the test hook's virtual pad: whitespace-separated `lx=`, `ly=`, `rx=`, `ry=` (-1..1),
+/// `lt=`, `rt=` (0..1) and button names (`a b x y lb rb start back ls rs`). Unknown tokens are
+/// ignored. The result goes through the same mapping as a real XInput pad.
+fn parse_test_pad(text: &str) -> XInputGamepad {
+    let mut pad = XInputGamepad::default();
+    let axis = |v: &str| -> i16 { (v.trim().parse::<f32>().unwrap_or(0.0).clamp(-1.0, 1.0) * 32767.0) as i16 };
+    let trig = |v: &str| -> u8 { (v.trim().parse::<f32>().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0) as u8 };
+    for tok in text.split_whitespace() {
+        let tok = tok.to_ascii_lowercase();
+        if let Some((k, v)) = tok.split_once('=') {
+            match k {
+                "lx" => pad.thumb_lx = axis(v),
+                "ly" => pad.thumb_ly = axis(v),
+                "rx" => pad.thumb_rx = axis(v),
+                "ry" => pad.thumb_ry = axis(v),
+                "lt" => pad.left_trigger = trig(v),
+                "rt" => pad.right_trigger = trig(v),
+                _ => {}
+            }
+            continue;
+        }
+        pad.buttons |= match tok.as_str() {
+            "a" => BTN_A,
+            "b" => BTN_B,
+            "x" => BTN_X,
+            "y" => BTN_Y,
+            "lb" => BTN_LB,
+            "rb" => BTN_RB,
+            "start" => BTN_START,
+            "back" => BTN_BACK,
+            "ls" => BTN_LEFT_THUMB,
+            "rs" => BTN_RIGHT_THUMB,
+            _ => 0,
+        };
+    }
+    pad
+}
+
+/// Whether a running go-to order must be replaced: none yet, the game dropped it, the gait or
+/// direction changed, P2 is close to its point, or it is old.
+fn move_order_stale(
+    prev: Option<&MoveOrder>,
+    heading: f32,
+    gait: Gait,
+    p2_pos: Vec3,
+    task_running: bool,
+    now_ms: u64,
+) -> bool {
+    let Some(prev) = prev else { return true };
+    if !task_running || prev.gait != gait {
+        return true;
+    }
+    if math::wrap_angle(heading - prev.heading).abs() > MOVE_REISSUE_ANGLE_RAD {
+        return true;
+    }
+    let flat = Vec3::new(prev.target.x - p2_pos.x, prev.target.y - p2_pos.y, 0.0);
+    flat.length() < MOVE_REISSUE_LEFT_M || now_ms.saturating_sub(prev.at_ms) >= MOVE_REFRESH_MS
+}
+
+/// The go-to order Player 2's ped is running.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MoveOrder {
+    heading: f32,
+    gait: Gait,
+    target: Vec3,
+    at_ms: u64,
 }
 
 /// Converts camera-relative stick input `(stick_x, stick_y)` and `camera_yaw` (radians, RAGE
@@ -686,7 +809,6 @@ struct State {
     p2_blip: Option<Blip>,
     p2_aim_yaw: f32,
     p2_aim_pitch: f32,
-    p2_was_moving: bool,
     p2_last_health: Option<i32>,
     p2_last_p1_fired_ms: u32,
     p2_applied_proofs: bool,
@@ -699,14 +821,37 @@ struct State {
 
     edges: EdgeTracker,
     last_tick_ms: u64,
-    last_nav_ms: u64,
-    last_shoot_ms: u64,
     last_spawn_try_ms: u64,
     last_menu_refresh_ms: u64,
     last_p2_connected: bool,
     last_p2_slot: Option<u32>,
     last_distance_m: f32,
     tick_task: Option<TaskId>,
+
+    /// Auto mode: the XInput slot Player 2's pad answered on, and when it last answered.
+    pad_slot: Option<u32>,
+    pad_seen_ms: u64,
+    /// Off-by-default test hook (`[mod] p2_test_input`): the virtual pad from the `.p2pad` file.
+    test_input: bool,
+    test_pad: Option<XInputGamepad>,
+    test_pad_read_ms: u64,
+    test_diag_ms: u64,
+    ticks: u32,
+
+    /// What Player 2's ped is doing for the pad.
+    move_order: Option<MoveOrder>,
+    idle_check_ms: u64,
+    fire_ms: u64,
+    melee_started_ms: u64,
+    melee_until_ms: u64,
+    melee_rearm: bool,
+    fire_orders: u32,
+    /// When Player 2's left stick went idle (auto-boarding waits for it).
+    stick_idle_since_ms: u64,
+    /// Player 2 driving: last order's time and steering, and whether it is under way.
+    drive_ms: u64,
+    drive_steer: f32,
+    drive_going: bool,
 }
 
 impl State {
@@ -727,7 +872,6 @@ impl State {
             p2_blip: None,
             p2_aim_yaw: 0.0,
             p2_aim_pitch: 0.0,
-            p2_was_moving: false,
             p2_last_health: None,
             p2_last_p1_fired_ms: 0,
             p2_applied_proofs: false,
@@ -740,15 +884,45 @@ impl State {
 
             edges: EdgeTracker::default(),
             last_tick_ms: 0,
-            last_nav_ms: 0,
-            last_shoot_ms: 0,
             last_spawn_try_ms: 0,
             last_menu_refresh_ms: 0,
             last_p2_connected: false,
             last_p2_slot: None,
             last_distance_m: 0.0,
             tick_task: None,
+
+            pad_slot: None,
+            pad_seen_ms: 0,
+            test_input: false,
+            test_pad: None,
+            test_pad_read_ms: 0,
+            test_diag_ms: 0,
+            ticks: 0,
+
+            move_order: None,
+            idle_check_ms: 0,
+            fire_ms: 0,
+            melee_started_ms: 0,
+            melee_until_ms: 0,
+            melee_rearm: false,
+            fire_orders: 0,
+            stick_idle_since_ms: 0,
+            drive_ms: 0,
+            drive_steer: 0.0,
+            drive_going: false,
         }
+    }
+
+    /// Forgets what Player 2's ped was told to do (a new ped, or co-op starting or stopping).
+    fn reset_drive(&mut self) {
+        self.move_order = None;
+        self.idle_check_ms = 0;
+        self.melee_started_ms = 0;
+        self.melee_until_ms = 0;
+        self.melee_rearm = false;
+        self.stick_idle_since_ms = 0;
+        self.drive_ms = 0;
+        self.drive_going = false;
     }
 
     fn tether_distance(&self) -> f32 {
@@ -808,20 +982,56 @@ impl State {
     }
 }
 
-/// Polls Player 2's live input device according to `mode`.
-fn read_p2_controls(mode: P2InputMode) -> P2Controls {
+/// The test hook's pad file next to the game (`mods\viper_couch_coop.p2pad`).
+fn read_test_pad_file() -> Option<XInputGamepad> {
+    let dir = sys::exe_dir();
+    if dir.is_empty() {
+        return None;
+    }
+    let path = sys::WidePath::join(&[&dir], "mods\\viper_couch_coop.p2pad");
+    let bytes = sys::read_file(&path, 4096)?;
+    Some(parse_test_pad(&String::from_utf8_lossy(&bytes)))
+}
+
+/// Polls Player 2's live input device according to `mode` (or the test pad, when the hook is on
+/// and its file exists).
+fn read_p2_controls(st: &mut State, now_ms: u64) -> P2Controls {
+    if st.test_input {
+        if now_ms.saturating_sub(st.test_pad_read_ms) >= TEST_PAD_READ_MS {
+            st.test_pad_read_ms = now_ms;
+            let pad = read_test_pad_file();
+            if pad != st.test_pad {
+                viper::log!("couch-coop: test pad {:?}", pad);
+            }
+            st.test_pad = pad;
+        }
+        if let Some(pad) = st.test_pad {
+            return controls_from_xinput(&pad, 9);
+        }
+    }
     if win32::focused_window().is_none() {
         return P2Controls::default();
     }
-    match mode {
+    match st.input_mode {
         P2InputMode::Keyboard => {
             let kb = read_game_keyboard();
             controls_from_keyboard(&kb)
         }
-        _ => match poll_xinput_slot(mode, win32::xinput_get_state) {
-            Some((slot, st)) => controls_from_xinput(&st.gamepad, slot),
-            None => P2Controls::default(),
-        },
+        mode => {
+            let lost = now_ms.saturating_sub(st.pad_seen_ms) >= PAD_LOST_GRACE_MS;
+            let sticky = if mode == P2InputMode::Auto { st.pad_slot } else { None };
+            match poll_xinput_slot(mode, sticky, lost, win32::xinput_get_state) {
+                Some((slot, xs)) => {
+                    if st.pad_slot != Some(slot) {
+                        viper::log!("couch-coop: Player 2 pad on XInput slot {slot}");
+                    }
+                    st.pad_slot = Some(slot);
+                    st.pad_seen_ms = now_ms;
+                    controls_from_xinput(&xs.gamepad, slot)
+                }
+                None => P2Controls::default(),
+            }
+        }
     }
 }
 
@@ -993,7 +1203,7 @@ fn setup_p2_ped(
     st.p2_spawned_by_us = spawned_by_us;
     st.p2_aim_yaw = ped.heading().unwrap_or(0.0);
     st.p2_aim_pitch = 0.0;
-    st.p2_was_moving = false;
+    st.reset_drive();
     st.p2_last_health = ped.health().ok();
 
     equip_p2_weapon_slot(g, ped, st.weapon_slot, false);
@@ -1290,7 +1500,7 @@ fn start_coop(g: &Game<'_>, st: &mut State) -> Result<()> {
     }
     st.active = true;
     st.last_spawn_try_ms = 0;
-    st.p2_was_moving = false;
+    st.reset_drive();
     let now = g.now_ms();
     let _ = ensure_p2_ped(g, st, now);
     let _ = g.notify("Couch Co-op active! Player 2 joined.");
@@ -1321,7 +1531,7 @@ fn stop_coop(g: &Game<'_>, st: &mut State, silent: bool, instant_cam: bool) {
         }
     }
     st.p2_spawned_by_us = false;
-    st.p2_was_moving = false;
+    st.reset_drive();
     st.p2_last_health = None;
     st.last_distance_m = 0.0;
 
@@ -1331,19 +1541,27 @@ fn stop_coop(g: &Game<'_>, st: &mut State, silent: bool, instant_cam: bool) {
     viper::log!("couch-coop: stopped");
 }
 
-/// Main 30 Hz co-op tick: polls P2 input, handles drop-in/drop-out, drives P2 movement/combat/
+/// Main co-op tick (every hook call): polls P2 input, handles drop-in/drop-out, drives P2 movement/combat/
 /// vehicles/health/tether, and updates the San Andreas shared camera.
 fn coop_tick(g: &Game<'_>, st: &mut State) -> Result<()> {
     let now_ms = g.now_ms();
     let dt_s = if st.last_tick_ms == 0 {
         TICK_MS as f32 / 1000.0
     } else {
-        (now_ms.saturating_sub(st.last_tick_ms) as f32 / 1000.0).clamp(0.01, 0.25)
+        (now_ms.saturating_sub(st.last_tick_ms) as f32 / 1000.0).clamp(0.001, 0.25)
     };
     st.last_tick_ms = now_ms;
+    st.ticks = st.ticks.wrapping_add(1);
 
     let menu_open = bus::any_menu_blocking(now_ms);
-    let controls = read_p2_controls(st.input_mode);
+    let controls = read_p2_controls(st, now_ms);
+    let stick_moving = controls.move_x.abs() > 0.05 || controls.move_y.abs() > 0.05;
+    if stick_moving {
+        st.stick_idle_since_ms = 0;
+    } else if st.stick_idle_since_ms == 0 {
+        st.stick_idle_since_ms = now_ms;
+    }
+    let stick_idle_ms = if st.stick_idle_since_ms == 0 { 0 } else { now_ms - st.stick_idle_since_ms };
     st.last_p2_connected = controls.connected;
     st.last_p2_slot = controls.source_slot;
 
@@ -1446,7 +1664,9 @@ fn coop_tick(g: &Game<'_>, st: &mut State) -> Result<()> {
         _ => false,
     };
 
-    if st.auto_board {
+    // Auto-board waits until Player 2 has let go of the stick for a moment, so walking away from
+    // the car isn't turned back into an enter order on every frame.
+    if st.auto_board && stick_idle_ms >= 1_500 {
         match (&p1_veh, &p2_veh) {
             (Some(v1), None) => {
                 if dist > 16.0 {
@@ -1500,17 +1720,29 @@ fn coop_tick(g: &Game<'_>, st: &mut State) -> Result<()> {
     // 4. Shared-screen camera update.
     update_shared_camera(g, st, p1_pos, p2_pos, same_vehicle, menu_open, dt_s);
 
-    // Pause P2 gameplay actions while any VIper mod menu is open.
+    if st.test_input && now_ms.saturating_sub(st.test_diag_ms) >= TEST_DIAG_MS {
+        st.test_diag_ms = now_ms;
+        log_p2_diag(g, st, &p2, p2_pos, &controls);
+    }
+
+    // Pause P2 gameplay actions while any VIper mod menu is open. A pad that is gone stops P2
+    // where it is (before, its last walk order kept running).
     if menu_open || !controls.connected {
+        if st.move_order.take().is_some() {
+            let _ = p2.stand_still(None);
+        }
         return Ok(());
     }
 
     // 5. Discrete P2 button actions.
     if (rising & EDGE_REGROUP) != 0 {
         teleport_p2_to_p1(g, &p1, &p2, true);
+        st.reset_drive();
         return Ok(());
     }
     if (rising & EDGE_VEHICLE) != 0 {
+        st.move_order = None;
+        st.idle_check_ms = now_ms;
         handle_p2_vehicle_toggle(g, &p1, &p2);
         return Ok(());
     }
@@ -1518,23 +1750,50 @@ fn coop_tick(g: &Game<'_>, st: &mut State) -> Result<()> {
         st.weapon_slot = st.weapon_slot.next();
         equip_p2_weapon_slot(g, &p2, st.weapon_slot, true);
     }
-    if (rising & EDGE_CROUCH_MELEE) != 0 && p2_veh.is_none() {
-        // Melee strike if a nearby non-P1 ped is within melee reach; otherwise crouch.
-        let melee_target = g
-            .peds_near(p2_pos, MELEE_STRIKE_RADIUS_M)
-            .into_iter()
-            .find(|cand| {
-                let a = cand.entity().address();
-                a != p1_addr && a != p2.entity().address() && cand.is_alive()
-            });
-        if let Some(target) = melee_target {
-            let _ = p2.fight(&target);
+
+    let on_foot = p2_veh.is_none();
+    let armed = st.weapon_slot != WeaponSlot::Unarmed;
+    let p2_addr = p2.entity().address();
+
+    // 6. Melee in progress: let the strike play, then hand the ped back to the stick.
+    if st.melee_until_ms != 0 {
+        let elapsed = now_ms.saturating_sub(st.melee_started_ms);
+        if now_ms >= st.melee_until_ms || (stick_moving && elapsed >= MELEE_STICK_CANCEL_MS) || !on_foot {
+            end_melee(g, st, &p2);
         } else {
-            issue_crouch_task(&p2, CROUCH_DURATION_MS);
+            return Ok(());
         }
     }
 
-    // 6. P2 Aiming (Right Stick + LT aim-assist).
+    // 7. Melee (`B`, or `RT` with no gun): a short fight order against the ped in front of P2.
+    // Before, `B` gave the game's full combat task against whichever ped was nearest (behind P2,
+    // a passer-by) and never ended it, so P2's combat AI kept the ped: it chased, took cover and
+    // fired on its own, and the stick only won now and then.
+    let melee_pressed = (rising & EDGE_CROUCH_MELEE) != 0 || (!armed && controls.rt > 0.25);
+    if on_foot && melee_pressed {
+        let facing = p2.heading().unwrap_or(st.p2_aim_yaw);
+        if let Some(target) = find_melee_target(g, p1_addr, p2_addr, p2_pos, facing) {
+            if armed {
+                let _ = p2.holster_weapon();
+                st.melee_rearm = true;
+            }
+            if p2.fight(&target).is_ok() {
+                st.melee_started_ms = now_ms;
+                st.melee_until_ms = now_ms + MELEE_WINDOW_MS;
+                st.move_order = None;
+                if st.test_input {
+                    viper::log!("couch-coop: P2 melee on ped {:#x}", target.entity().address());
+                }
+                return Ok(());
+            }
+        } else if (rising & EDGE_CROUCH_MELEE) != 0 {
+            issue_crouch_task(&p2, CROUCH_DURATION_MS);
+            st.move_order = None;
+            st.idle_check_ms = now_ms + CROUCH_DURATION_MS as u64;
+        }
+    }
+
+    // 8. P2 Aiming (Right Stick + LT/RT aim-assist).
     let cam_yaw = if st.shared_cam_active {
         st.shared_cam_yaw
     } else {
@@ -1547,72 +1806,254 @@ fn coop_tick(g: &Game<'_>, st: &mut State) -> Result<()> {
             .clamp(-AIM_PITCH_LIMIT_RAD, AIM_PITCH_LIMIT_RAD);
     }
 
-    let aim_assist = if controls.lt > 0.25 || controls.rt > 0.25 {
+    let wants_aim = armed && (controls.lt > 0.25 || controls.rt > 0.25);
+    let aim_assist = if wants_aim {
         find_aim_assist_target(g, p1_addr, &p2, st.p2_aim_yaw)
     } else {
         None
     };
-
     if let Some((_, lock_pos)) = &aim_assist {
         let rot = look_at(p2_pos + Vec3::new(0.0, 0.0, 1.2), *lock_pos);
         st.p2_aim_yaw = rot.yaw;
         st.p2_aim_pitch = rot.pitch.clamp(-AIM_PITCH_LIMIT_RAD, AIM_PITCH_LIMIT_RAD);
     }
-
-    // 7. P2 Shooting / Attacking (`RT` / `R2` / `O`) — works both on foot and as vehicle drive-by!
-    if controls.rt > 0.25 && now_ms.saturating_sub(st.last_shoot_ms) >= SHOOT_REISSUE_MS {
-        st.last_shoot_ms = now_ms;
-        if st.weapon_slot == WeaponSlot::Unarmed && p2_veh.is_none() {
-            if let Some((target, _)) = aim_assist {
-                let _ = p2.fight(&target);
-            }
-        } else {
-            let aim_target = match aim_assist {
-                Some((_, pos)) => pos,
-                None => {
-                    let dir = math::look_direction(Rotation {
-                        pitch: st.p2_aim_pitch,
-                        roll: 0.0,
-                        yaw: st.p2_aim_yaw,
-                    });
-                    p2_pos + Vec3::new(0.0, 0.0, 1.25) + dir * 25.0
-                }
-            };
-            let _ = p2.shoot_at_coord(aim_target, Some(280), FIRING_PATTERN_FULL_AUTO, true);
+    let aim_point = match aim_assist {
+        Some((_, pos)) => pos,
+        None => {
+            let dir = math::look_direction(Rotation {
+                pitch: st.p2_aim_pitch,
+                roll: 0.0,
+                yaw: st.p2_aim_yaw,
+            });
+            p2_pos + Vec3::new(0.0, 0.0, 1.25) + dir * AIM_DISTANCE_M
         }
+    };
+
+    // 9. Aim and fire (on foot or as a drive-by): while RT is held, fire orders at the aim point.
+    let aiming = on_foot && wants_aim;
+    let firing = armed && controls.rt > 0.25;
+    if firing && now_ms.saturating_sub(st.fire_ms) >= FIRE_REISSUE_MS {
+        st.fire_ms = now_ms;
+        let _ = p2.shoot_at_coord(aim_point, Some(FIRE_ORDER_MS), FIRING_PATTERN_FULL_AUTO, true);
+        st.fire_orders = st.fire_orders.wrapping_add(1);
     }
 
-    // 8. P2 On-Foot Locomotion (Left Stick / IJKL relative to shared/rendered camera).
-    if p2_veh.is_none() {
-        if let Some((world_vec, move_heading, gait)) =
-            stick_to_world_move(controls.move_x, controls.move_y, cam_yaw, controls.sprint_held)
-        {
-            if controls.aim_x.abs() <= 0.05 && controls.lt <= 0.25 {
-                st.p2_aim_yaw = move_heading;
+    // 10. P2 On-Foot Locomotion (Left Stick / IJKL relative to shared/rendered camera).
+    if !on_foot {
+        st.move_order = None;
+        if let Some(v) = &p2_veh {
+            let p2_drives = v
+                .driver()
+                .ok()
+                .flatten()
+                .is_some_and(|d| d.entity().address() == p2_addr);
+            // In Player 1's car P1 drives; in their own car Player 2 does.
+            if p2_drives && !same_vehicle {
+                drive_p2_vehicle(st, &p2, v, &controls, now_ms);
             }
-            if now_ms.saturating_sub(st.last_nav_ms) >= NAV_REISSUE_MS || !st.p2_was_moving {
-                st.last_nav_ms = now_ms;
-                let lookahead = match gait {
-                    Gait::Sprint => 6.5,
-                    Gait::Run => 4.8,
-                    _ => 3.2,
-                };
-                let target = p2_pos + world_vec * lookahead;
-                let _ = p2.go_to(target, gait);
-            }
-            st.p2_was_moving = true;
+        }
+        return Ok(());
+    }
+    if let Some((_, move_heading, gait)) =
+        stick_to_world_move(controls.move_x, controls.move_y, cam_yaw, controls.sprint_held)
+    {
+        if !aiming && controls.aim_x.abs() <= 0.05 {
+            st.p2_aim_yaw = move_heading;
+        }
+        let gait = if aiming { Gait::Walk } else { gait };
+        let status = if st.move_order.is_some() {
+            p2.task_of(TaskKind::GO_TO).map(|t| t.status(g)).ok()
         } else {
-            if st.p2_was_moving {
-                st.p2_was_moving = false;
-                let _ = p2.stand_still(Some(600));
+            None
+        };
+        // Paused: the game's own AI is reacting (flee, cover, a fight) on top of the order.
+        // Take the ped back at once instead of waiting for the reaction to end.
+        if status == Some(viper::TaskStatus::Paused) {
+            let _ = p2.clear_tasks();
+        }
+        let running = matches!(status, Some(viper::TaskStatus::Running | viper::TaskStatus::Waiting));
+        if move_order_stale(st.move_order.as_ref(), move_heading, gait, p2_pos, running, now_ms) {
+            let target = p2_pos + math::forward(move_heading) * MOVE_LOOKAHEAD_M;
+            if p2.go_to(target, gait).is_ok() {
+                st.move_order = Some(MoveOrder {
+                    heading: move_heading,
+                    gait,
+                    target,
+                    at_ms: now_ms,
+                });
             }
-            if controls.aim_x.abs() > 0.05 || controls.lt > 0.25 {
-                let _ = p2.set_heading(st.p2_aim_yaw);
+        }
+    } else {
+        if st.move_order.take().is_some() {
+            let _ = p2.stand_still(None);
+            st.idle_check_ms = now_ms;
+        } else if !aiming && now_ms >= st.idle_check_ms + IDLE_REASSERT_MS {
+            st.idle_check_ms = now_ms;
+            // Keep the idle ped for the pad: when the game's AI took it over (a flee or a fight
+            // after gunfire, the story partner's follow), stand it still again. Getting in or out
+            // of a vehicle is left alone.
+            let active = |k: TaskKind| p2.task_of(k).map(|t| t.status(g)).ok();
+            let still = active(TaskKind::STAND_STILL);
+            let boarding = [TaskKind::ENTER_VEHICLE, TaskKind::LEAVE_VEHICLE]
+                .iter()
+                .any(|&k| active(k).is_some_and(|s| s.is_active()));
+            if !boarding && still != Some(viper::TaskStatus::Running) {
+                if still == Some(viper::TaskStatus::Paused) {
+                    let _ = p2.clear_tasks();
+                }
+                let _ = p2.stand_still(None);
             }
+        }
+        if aiming {
+            let _ = p2.set_heading(st.p2_aim_yaw);
         }
     }
 
     Ok(())
+}
+
+/// Player 2 at the wheel: RT is the throttle (how fast), the left stick steers (the point ahead
+/// turns with it). Without RT the car is brought to a stop once.
+fn drive_p2_vehicle(st: &mut State, p2: &Ped<'_>, v: &Vehicle<'_>, c: &P2Controls, now_ms: u64) {
+    let (Ok(pos), Ok(heading)) = (v.entity().position(), v.entity().heading()) else { return };
+    if c.rt <= 0.25 {
+        if st.drive_going {
+            st.drive_going = false;
+            // Arrived at once: the drive task brakes and holds the car.
+            let _ = p2.drive_to(v, pos, 1.0, DrivingStyle::NORMAL, 50.0);
+        }
+        return;
+    }
+    let steer = drive_steer_bucket(c.move_x);
+    if st.drive_going && steer == st.drive_steer && now_ms.saturating_sub(st.drive_ms) < DRIVE_REISSUE_MS {
+        return;
+    }
+    let (target, speed) = drive_order(pos, heading, steer, c.rt);
+    if p2.drive_to(v, target, speed, DrivingStyle::NORMAL, 2.0).is_ok() {
+        st.drive_going = true;
+        st.drive_steer = steer;
+        st.drive_ms = now_ms;
+    }
+}
+
+/// The stick's steering, in steps (so small wobbles don't re-give the order every frame).
+fn drive_steer_bucket(stick_x: f32) -> f32 {
+    let q = stick_x.clamp(-1.0, 1.0) / DRIVE_STEER_STEP;
+    let n = if q >= 0.0 { (q + 0.5) as i32 } else { (q - 0.5) as i32 };
+    n as f32 * DRIVE_STEER_STEP
+}
+
+/// The point a P2 driver heads for and how fast: `DRIVE_AHEAD_M` ahead of the car, turned by the
+/// steering (right stick = right turn), at a speed from the trigger.
+fn drive_order(pos: Vec3, heading: f32, steer: f32, rt: f32) -> (Vec3, f32) {
+    let dir = math::forward(heading - steer * DRIVE_MAX_STEER_RAD);
+    let speed = DRIVE_MIN_SPEED + (DRIVE_MAX_SPEED - DRIVE_MIN_SPEED) * rt.clamp(0.0, 1.0);
+    (pos + dir * DRIVE_AHEAD_M, speed)
+}
+
+/// Ends a melee order: the fight task goes, the gun comes back if it was put away for the strike.
+fn end_melee(g: &Game<'_>, st: &mut State, p2: &Ped<'_>) {
+    if let Ok(h) = p2.handle() {
+        Task::new(h, TaskKind::FIGHT).cancel(g);
+    }
+    let _ = p2.stand_still(None);
+    if st.melee_rearm {
+        if let Some(w) = find_weapon_for_slot(g, st.weapon_slot) {
+            let _ = p2.select_weapon(w);
+        }
+    }
+    st.melee_rearm = false;
+    st.melee_started_ms = 0;
+    st.melee_until_ms = 0;
+    st.move_order = None;
+    st.idle_check_ms = g.now_ms();
+}
+
+/// The live ped P2 can hit: within reach and in front of `facing` (or right next to P2), never
+/// Player 1. The closest wins.
+fn find_melee_target<'g>(
+    g: &'g Game<'g>,
+    p1_addr: usize,
+    p2_addr: usize,
+    p2_pos: Vec3,
+    facing: f32,
+) -> Option<Ped<'g>> {
+    let fwd = math::forward(facing);
+    let mut best: Option<(f32, Ped<'g>)> = None;
+    for cand in g.peds_near(p2_pos, MELEE_STRIKE_RADIUS_M) {
+        let a = cand.entity().address();
+        if a == p1_addr || a == p2_addr || !cand.is_alive() {
+            continue;
+        }
+        if cand.death_state().map(|d| d.is_dead()).unwrap_or(true) {
+            continue;
+        }
+        let Ok(pos) = cand.position() else { continue };
+        if (pos.z - p2_pos.z).abs() > 2.0 {
+            continue;
+        }
+        if !melee_reachable(p2_pos, fwd, pos) {
+            continue;
+        }
+        let d = pos.distance(p2_pos);
+        if best.as_ref().is_none_or(|(bd, _)| d < *bd) {
+            best = Some((d, cand));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Whether a ped at `pos` is in P2's melee reach: in front within the cone, or right beside P2.
+fn melee_reachable(p2_pos: Vec3, fwd: Vec3, pos: Vec3) -> bool {
+    let to = Vec3::new(pos.x - p2_pos.x, pos.y - p2_pos.y, 0.0);
+    let d = to.length();
+    if d > MELEE_STRIKE_RADIUS_M {
+        return false;
+    }
+    if d < 1.2 {
+        return true;
+    }
+    (to * (1.0 / d)).dot(fwd) >= MELEE_CONE_MIN_DOT
+}
+
+/// Test hook diagnostics (only with `p2_test_input`): what P2's ped is doing, twice a second.
+fn log_p2_diag(g: &Game<'_>, st: &mut State, p2: &Ped<'_>, p2_pos: Vec3, c: &P2Controls) {
+    let status = |k: TaskKind| -> &'static str {
+        match p2.task_of(k).map(|t| t.status(g)) {
+            Ok(viper::TaskStatus::Running) => "run",
+            Ok(viper::TaskStatus::Waiting) => "wait",
+            Ok(viper::TaskStatus::Paused) => "PAUSED",
+            Ok(viper::TaskStatus::Done) => "-",
+            _ => "?",
+        }
+    };
+    let speed = p2.entity().speed().unwrap_or(-1.0);
+    let heading = p2.heading().unwrap_or(0.0);
+    let weapon = p2.weapon_in_hand().ok().flatten().map(|w| w.hash()).unwrap_or(0);
+    let fired = p2.last_fired_ms().unwrap_or(0);
+    viper::log!(
+        "couch-coop: diag ticks={} pos=({:.2},{:.2},{:.2}) speed={:.2} heading={:.1} stick=({:.2},{:.2}) lt={:.2} rt={:.2} goto={} still={} fight={} order={} melee={} weapon={:#x} last_fired={} fire_orders={} hp={}",
+        st.ticks,
+        p2_pos.x,
+        p2_pos.y,
+        p2_pos.z,
+        speed,
+        heading.to_degrees(),
+        c.move_x,
+        c.move_y,
+        c.lt,
+        c.rt,
+        status(TaskKind::GO_TO),
+        status(TaskKind::STAND_STILL),
+        status(TaskKind::FIGHT),
+        st.move_order.is_some(),
+        st.melee_until_ms != 0,
+        weapon,
+        fired,
+        st.fire_orders,
+        p2.health().unwrap_or(-1),
+    );
+    st.ticks = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1800,6 +2241,10 @@ fn register(m: &mut Mod) {
     });
 
     // Startup: seed TOML keybind, load persisted settings, and start 30 Hz poll/control loop.
+    // Off-by-default test hook: `[mod] p2_test_input = true` drives Player 2 from
+    // `mods\viper_couch_coop.p2pad` and logs what P2's ped does.
+    state.borrow_mut().test_input = m.setting_bool("p2_test_input").unwrap_or(false);
+
     let st_start = state.clone();
     m.on_start(move |g| {
         ensure_launcher_keybindings_seeded();
@@ -1984,14 +2429,88 @@ mod tests {
     fn auto_slot_prefers_pad2_then_falls_back_to_pad1() {
         let dummy = XInputState::default();
         // Both Pad 1 (0) and Pad 2 (1) connected -> picks Pad 2 (1)
-        let got = poll_xinput_slot(P2InputMode::Auto, |s| (s == 0 || s == 1).then_some(dummy));
+        let got = poll_xinput_slot(P2InputMode::Auto, None, true, |s| (s == 0 || s == 1).then_some(dummy));
         assert_eq!(got.map(|(s, _)| s), Some(1));
         // Only Pad 1 (0) connected -> falls back to Pad 1 (0)
-        let got = poll_xinput_slot(P2InputMode::Auto, |s| (s == 0).then_some(dummy));
+        let got = poll_xinput_slot(P2InputMode::Auto, None, true, |s| (s == 0).then_some(dummy));
         assert_eq!(got.map(|(s, _)| s), Some(0));
         // Explicit Pad 3 (2) ignores Pad 2 (1)
-        let got = poll_xinput_slot(P2InputMode::Pad3, |s| (s == 1).then_some(dummy));
+        let got = poll_xinput_slot(P2InputMode::Pad3, None, true, |s| (s == 1).then_some(dummy));
         assert!(got.is_none());
+    }
+
+    #[test]
+    fn auto_slot_sticks_to_player2_pad_through_dropped_reads() {
+        let dummy = XInputState::default();
+        // P2 was on slot 2 and still answers: kept even though slot 1 answers too.
+        let got = poll_xinput_slot(P2InputMode::Auto, Some(2), false, |s| (s == 1 || s == 2).then_some(dummy));
+        assert_eq!(got.map(|(s, _)| s), Some(2));
+        // One dropped read of slot 1 inside the grace time: never Player 1's slot 0 instead.
+        let got = poll_xinput_slot(P2InputMode::Auto, Some(1), false, |s| (s == 0).then_some(dummy));
+        assert!(got.is_none());
+        // Gone for longer than the grace time: scans again.
+        let got = poll_xinput_slot(P2InputMode::Auto, Some(1), true, |s| (s == 0).then_some(dummy));
+        assert_eq!(got.map(|(s, _)| s), Some(0));
+    }
+
+    #[test]
+    fn test_pad_file_maps_like_a_real_pad() {
+        let pad = parse_test_pad("ly=1 rx=-0.5 rt=1 b lb junk=3 zz");
+        assert_eq!(pad.thumb_ly, 32767);
+        assert_eq!(pad.thumb_rx, -16383);
+        assert_eq!(pad.right_trigger, 255);
+        assert_eq!(pad.left_trigger, 0);
+        assert_eq!(pad.buttons, BTN_B | BTN_LB);
+        let c = controls_from_xinput(&pad, 9);
+        assert!(approx(c.move_y, 1.0, 1e-3) && approx(c.rt, 1.0, 1e-4));
+        assert_eq!(c.edge_bits, EDGE_CROUCH_MELEE | EDGE_REGROUP);
+        assert_eq!(parse_test_pad(""), XInputGamepad::default());
+    }
+
+    #[test]
+    fn move_order_kept_while_the_stick_holds_its_direction() {
+        let here = Vec3::new(0.0, 0.0, 0.0);
+        let order = MoveOrder { heading: 0.0, gait: Gait::Run, target: Vec3::new(0.0, 12.0, 0.0), at_ms: 1_000 };
+        // Nothing yet, or the game dropped it -> new order.
+        assert!(move_order_stale(None, 0.0, Gait::Run, here, false, 1_000));
+        assert!(move_order_stale(Some(&order), 0.0, Gait::Run, here, false, 1_100));
+        // Same direction (small wobble), same gait, far from the point -> kept.
+        assert!(!move_order_stale(Some(&order), 0.1, Gait::Run, here, true, 1_100));
+        // Turned past the threshold, or a new gait -> new order.
+        assert!(move_order_stale(Some(&order), 0.4, Gait::Run, here, true, 1_100));
+        assert!(move_order_stale(Some(&order), 0.0, Gait::Sprint, here, true, 1_100));
+        // Close to the point, or old -> new order.
+        assert!(move_order_stale(Some(&order), 0.0, Gait::Run, Vec3::new(0.0, 8.0, 0.0), true, 1_100));
+        assert!(move_order_stale(Some(&order), 0.0, Gait::Run, here, true, 1_000 + MOVE_REFRESH_MS));
+        // Wrap-around: 359 deg vs 1 deg is a small turn.
+        let north = MoveOrder { heading: 6.2, ..order };
+        assert!(!move_order_stale(Some(&north), 0.02, Gait::Run, here, true, 1_100));
+    }
+
+    #[test]
+    fn p2_driving_steers_and_scales_speed() {
+        let pos = Vec3::new(0.0, 0.0, 0.0);
+        // Straight ahead (north), full trigger.
+        let (t, v) = drive_order(pos, 0.0, 0.0, 1.0);
+        assert!(approx(t.x, 0.0, 1e-3) && approx(t.y, DRIVE_AHEAD_M, 1e-3));
+        assert!(approx(v, DRIVE_MAX_SPEED, 1e-4));
+        // Stick right turns the point to the right (east, +x) when heading north.
+        let (t, v) = drive_order(pos, 0.0, 1.0, 0.0);
+        assert!(t.x > 10.0);
+        assert!(approx(v, DRIVE_MIN_SPEED, 1e-4));
+        // Small wobbles stay in one step.
+        assert_eq!(drive_steer_bucket(0.03), drive_steer_bucket(-0.03));
+        assert!(drive_steer_bucket(0.5) > 0.4);
+    }
+
+    #[test]
+    fn melee_reach_is_in_front_or_right_beside() {
+        let p2 = Vec3::new(0.0, 0.0, 0.0);
+        let fwd = math::forward(0.0); // north
+        assert!(melee_reachable(p2, fwd, Vec3::new(0.0, 2.5, 0.0)));
+        assert!(!melee_reachable(p2, fwd, Vec3::new(0.0, -2.5, 0.0))); // behind
+        assert!(melee_reachable(p2, fwd, Vec3::new(0.0, -1.0, 0.0))); // touching
+        assert!(!melee_reachable(p2, fwd, Vec3::new(0.0, 4.0, 0.0))); // too far
     }
 
     #[test]

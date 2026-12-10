@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.1.3
+
+- **Player 2 responds right away and keeps moving.** The mod now reads the second controller on
+  every update VIper gets and keeps one walk order running while the stick points the same way.
+  Before, the walk order was thrown away and given again 8 times a second, and Player 2 stood
+  still for a moment after each one. Letting go of the stick now stops Player 2 where they are.
+- **The game's AI no longer takes Player 2 over.** When the character starts doing something on its
+  own (running off scared, joining a fight, the story partner following you), the mod takes it back
+  at once.
+- **Melee hits the person in front of you, then you're in control again.** B (or RT with no gun)
+  goes for the nearest person in front of Player 2, never Player 1, for under 2 seconds, and moving
+  the stick ends it early. Before, it started the game's full combat AI against whoever stood
+  nearest, even behind Player 2, and never stopped it.
+- **Player 2's controller stays Player 2's.** With "Auto" input, one missed read of controller 2
+  no longer switches Player 2 to controller 1 for that moment.
+- **Player 2 can drive their own car (new, untested).** In a car that isn't Player 1's, with
+  Player 2 at the wheel: hold RT to drive (how far you press it sets the speed), steer with the left
+  stick, let go of RT to stop.
+- Auto-board waits until Player 2 lets go of the stick, so walking away from your car works.
+- Known issue: Player 2's aiming and shooting are still unreliable. The game only fires for a
+  character that already has a gun task, and the command that gives one didn't work in testing.
+  A proper fix needs a VIper update.
+- Same keys and settings as before.
+
 ## v0.1.2
 
 - **Fix: no more crash when the menu opens.** The previous release was built on a VIper menu change (text that shrinks to fit) that made the game crash with a "device removed" error whenever this mod's menu opened. The menu is back to the VIper 0.2.24 one; your keys and settings are kept (VIper 8711262f).

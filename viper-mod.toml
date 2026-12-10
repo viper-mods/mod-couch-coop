@@ -2,6 +2,6 @@
 id = "couch-coop"
 dll = "viper_couch_coop.dll"
 name = "Couch Co-op"
-description = "San Andreas-style shared-screen 2-player local co-op for GTA VI! Player 2 controls Jason/Lucia using a 2nd XInput controller (or Keyboard IJKL fallback) with full movement, sprinting, aiming/shooting, melee, weapon cycling, vehicle sharing + drive-bys, dynamic San Andreas shared camera framing, Auto-Revive/Invincible modes, friendly-fire toggle, and drop-in/drop-out via Alt+C or Controller #2 Start."
+description = "San Andreas-style shared-screen 2-player local co-op for GTA VI! Player 2 controls Jason/Lucia using a 2nd XInput controller (or Keyboard IJKL fallback) with full movement, sprinting, aiming/shooting, melee, weapon cycling, vehicle sharing + drive-bys, driving their own car, dynamic San Andreas shared camera framing, Auto-Revive/Invincible modes, friendly-fire toggle, and drop-in/drop-out via Alt+C or Controller #2 Start."
 license = "GPL-3.0-or-later"
 abi = 2
