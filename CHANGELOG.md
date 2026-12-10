@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.1.5
+
+- Menu works with a controller (hold L3+R3 to open; VIper framework aa18256e).
+
 ## v0.1.4
 
 - **Player 2 can aim and shoot.** Hold LT to aim: Player 2 raises their gun and turns to the
