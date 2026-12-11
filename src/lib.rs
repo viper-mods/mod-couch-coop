@@ -2,8 +2,8 @@
 //! San Andreas-style shared-screen 2-player local co-op!
 //!
 //! - **Player 1** controls the active protagonist (Jason or Lucia) using primary controls.
-//! - **Player 2** controls the partner protagonist (or companion ped) using a 2nd XInput
-//!   controller (zero-import PEB `LoadLibraryW` -> `XInputGetState`) or optional 2nd-player
+//! - **Player 2** controls the partner protagonist (or companion ped) using a 2nd controller of
+//!   any kind (GameInput devices, the game's own pads, XInput; see `pads`) or optional 2nd-player
 //!   keyboard keys (`I/J/K/L`, `Right Shift`, `U`, `O`, `H`, `P`, `Right Ctrl`).
 //! - **San Andreas-Style Dynamic Shared Camera**: smoothly frames the midpoint between P1 and
 //!   P2 when separated on foot, pulling back proportionally to their distance, and seamlessly
@@ -45,11 +45,19 @@ use viper_rt::keys::{read_game_keyboard, KeyState, KeyTable};
 use viper_rt::layout::game as g_layout;
 use viper_rt::math;
 use viper_rt::sys;
-use viper_rt::win32::{self, XInputGamepad, XInputState};
+use viper_rt::win32::{self, XInputGamepad};
+
+mod melee;
+mod pads;
+mod police;
+mod reticle;
+use pads::{pick_auto, Claim, Pads, Source};
+use police::{Crime, PoliceModels};
+use reticle::{Mark, Reticle};
 
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.3";
+const MOD_VERSION: &str = "0.1.7";
 
 // Verified GTA VI 1.0.2.1 protagonist model hashes & secondary player ped native.
 const JASON_MODEL: Model = Model::from_hash(0xFBF1_DAE4_1545_B75D);
@@ -95,6 +103,8 @@ const AIM_DISTANCE_M: f32 = 25.0;
 
 // Melee: a short fight order against the ped in front, then control comes back to the stick.
 const MELEE_WINDOW_MS: u64 = 1_800;
+/// When to check that the game's melee task started (else a fight order takes over).
+const MELEE_CHECK_MS: u64 = 450;
 const MELEE_STICK_CANCEL_MS: u64 = 350;
 const MELEE_CONE_MIN_DOT: f32 = 0.35;
 
@@ -164,22 +174,39 @@ const ROW_STATUS: usize = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum P2InputMode {
+    /// The first controller that isn't Player 1's (any kind, see `pads`).
     Auto,
-    Pad2,
-    Pad3,
-    Pad4,
+    /// One device, whatever Player 1 does.
+    Device(Source),
     Keyboard,
 }
 
 impl P2InputMode {
-    const ALL: [Self; 5] = [Self::Auto, Self::Pad2, Self::Pad3, Self::Pad4, Self::Keyboard];
+    /// Menu order: Auto, the GameInput controllers, XInput 1-4, the game's player 2-4 pads, keys.
+    const ALL: [Self; 13] = [
+        Self::Auto,
+        Self::Device(Source::GameInput(0)),
+        Self::Device(Source::GameInput(1)),
+        Self::Device(Source::GameInput(2)),
+        Self::Device(Source::GameInput(3)),
+        Self::Device(Source::XInput(0)),
+        Self::Device(Source::XInput(1)),
+        Self::Device(Source::XInput(2)),
+        Self::Device(Source::XInput(3)),
+        Self::Device(Source::GameUser(1)),
+        Self::Device(Source::GameUser(2)),
+        Self::Device(Source::GameUser(3)),
+        Self::Keyboard,
+    ];
 
+    /// Stored index (0-4 are the 0.1.x values: Auto, XInput 2, 3, 4, Keyboard).
     fn from_idx(i: i64) -> Self {
         match i {
-            1 => Self::Pad2,
-            2 => Self::Pad3,
-            3 => Self::Pad4,
+            1..=3 => Self::Device(Source::XInput(i as u8)),
             4 => Self::Keyboard,
+            5..=8 => Self::Device(Source::GameInput((i - 5) as u8)),
+            9 => Self::Device(Source::XInput(0)),
+            10..=12 => Self::Device(Source::GameUser((i - 9) as u8)),
             _ => Self::Auto,
         }
     }
@@ -187,25 +214,24 @@ impl P2InputMode {
     fn as_idx(self) -> i64 {
         match self {
             Self::Auto => 0,
-            Self::Pad2 => 1,
-            Self::Pad3 => 2,
-            Self::Pad4 => 3,
+            Self::Device(Source::XInput(0)) => 9,
+            Self::Device(Source::XInput(i)) => i as i64,
             Self::Keyboard => 4,
+            Self::Device(Source::GameInput(i)) => 5 + i as i64,
+            Self::Device(Source::GameUser(u)) => 9 + u as i64,
         }
     }
 
     fn next(self) -> Self {
-        let idx = (self.as_idx() as usize + 1) % Self::ALL.len();
-        Self::ALL[idx]
+        let at = Self::ALL.iter().position(|&m| m == self).unwrap_or(0);
+        Self::ALL[(at + 1) % Self::ALL.len()]
     }
 
-    fn label(self) -> &'static str {
+    fn label(self, pads: &Pads) -> String {
         match self {
-            Self::Auto => "Auto (Pad 2 / Pad 1)",
-            Self::Pad2 => "Controller 2 (Slot 1)",
-            Self::Pad3 => "Controller 3 (Slot 2)",
-            Self::Pad4 => "Controller 4 (Slot 3)",
-            Self::Keyboard => "Keyboard (IJKL)",
+            Self::Auto => String::from("Auto (first pad that isn't P1's)"),
+            Self::Device(s) => s.label(pads.make_of(s)),
+            Self::Keyboard => String::from("Keyboard (IJKL)"),
         }
     }
 }
@@ -353,7 +379,8 @@ impl P2Identity {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct P2Controls {
     connected: bool,
-    source_slot: Option<u32>,
+    /// The device the input came from (`None`: keyboard or the test pad).
+    source: Option<Source>,
     /// Left stick / IJKL movement: `x` right (-1..1), `y` forward (-1..1).
     move_x: f32,
     move_y: f32,
@@ -418,8 +445,8 @@ fn normalize_trigger(raw: u8, threshold: u8) -> f32 {
     ((raw - threshold) as f32 / span).clamp(0.0, 1.0)
 }
 
-/// Converts an `XInputGamepad` snapshot into normalized [`P2Controls`].
-fn controls_from_xinput(pad: &XInputGamepad, slot: u32) -> P2Controls {
+/// Converts an XInput-style pad snapshot (from any source) into normalized [`P2Controls`].
+fn controls_from_pad(pad: &XInputGamepad, source: Option<Source>) -> P2Controls {
     let (move_x, move_y) = apply_stick_deadzone(pad.thumb_lx, pad.thumb_ly, LEFT_STICK_DEADZONE);
     let (aim_x, aim_y) = apply_stick_deadzone(pad.thumb_rx, pad.thumb_ry, RIGHT_STICK_DEADZONE);
     let lt = normalize_trigger(pad.left_trigger, TRIGGER_THRESHOLD);
@@ -445,7 +472,7 @@ fn controls_from_xinput(pad: &XInputGamepad, slot: u32) -> P2Controls {
 
     P2Controls {
         connected: true,
-        source_slot: Some(slot),
+        source,
         move_x,
         move_y,
         aim_x,
@@ -492,7 +519,7 @@ fn controls_from_keyboard(kb: &KeyTable) -> P2Controls {
 
     P2Controls {
         connected: true,
-        source_slot: None,
+        source: None,
         move_x: mx,
         move_y: my,
         aim_x: 0.0,
@@ -501,43 +528,6 @@ fn controls_from_keyboard(kb: &KeyTable) -> P2Controls {
         rt: if shoot { 1.0 } else { 0.0 },
         sprint_held: rshift,
         edge_bits,
-    }
-}
-
-/// Selects which XInput slot to poll for Player 2 given `mode` and a slot-reader closure.
-///
-/// In `Auto`, `sticky` is the slot Player 2 used last: it is kept for as long as it answers, and
-/// while it is missing (`sticky_lost` true, inside the grace time) nothing else is picked. Before,
-/// every read scanned slots 1, 2, 3, 0 afresh, so one dropped read of Player 2's pad switched to
-/// slot 0, Player 1's own pad, for that frame: Player 2's character copied Player 1's stick.
-fn poll_xinput_slot(
-    mode: P2InputMode,
-    sticky: Option<u32>,
-    sticky_lost: bool,
-    mut read_slot: impl FnMut(u32) -> Option<XInputState>,
-) -> Option<(u32, XInputState)> {
-    match mode {
-        P2InputMode::Auto => {
-            if let Some(slot) = sticky {
-                if let Some(st) = read_slot(slot) {
-                    return Some((slot, st));
-                }
-                if !sticky_lost {
-                    return None;
-                }
-            }
-            // Prefer dedicated P2 controllers (slots 1, 2, 3), fall back to slot 0 if only 1 pad.
-            for slot in [1u32, 2, 3, 0] {
-                if let Some(st) = read_slot(slot) {
-                    return Some((slot, st));
-                }
-            }
-            None
-        }
-        P2InputMode::Pad2 => read_slot(1).map(|s| (1, s)),
-        P2InputMode::Pad3 => read_slot(2).map(|s| (2, s)),
-        P2InputMode::Pad4 => read_slot(3).map(|s| (3, s)),
-        P2InputMode::Keyboard => None,
     }
 }
 
@@ -824,13 +814,22 @@ struct State {
     last_spawn_try_ms: u64,
     last_menu_refresh_ms: u64,
     last_p2_connected: bool,
-    last_p2_slot: Option<u32>,
+    last_p2_source: Option<Source>,
     last_distance_m: f32,
     tick_task: Option<TaskId>,
 
-    /// Auto mode: the XInput slot Player 2's pad answered on, and when it last answered.
-    pad_slot: Option<u32>,
+    /// Every pad source (GameInput devices, the game's users, XInput).
+    pads: Pads,
+    /// Auto mode: the device Player 2's pad answered on, and when it last answered.
+    pad_source: Option<Source>,
     pad_seen_ms: u64,
+    /// Auto mode: a pad Player 2 claimed by holding Back, when Auto couldn't tell the pads apart.
+    claimed: Option<Source>,
+    claim: Claim,
+    /// Auto mode had two or more controllers and none it could give Player 2.
+    auto_ambiguous: bool,
+    pad_scan_ms: u64,
+    pad_pick_ms: u64,
     /// Off-by-default test hook (`[mod] p2_test_input`): the virtual pad from the `.p2pad` file.
     test_input: bool,
     test_pad: Option<XInputGamepad>,
@@ -845,7 +844,21 @@ struct State {
     melee_started_ms: u64,
     melee_until_ms: u64,
     melee_rearm: bool,
+    /// The running melee is the game's own melee task (else a short fight order), and when to
+    /// check that it started.
+    melee_direct: bool,
+    melee_check_ms: u64,
+    melee_target: Option<ScriptHandle>,
+    /// What the direct melee command did the first time (logged once).
+    melee_logged: bool,
     fire_orders: u32,
+    /// Player 2's last shot (game clock), for the police.
+    p2_last_shot: u32,
+    police: PoliceModels,
+    police_engage_ms: u64,
+    /// When P2's empty hands were last given the selected weapon again.
+    rearm_ms: u64,
+    reticle: Reticle,
     /// Player 2 holds a gun task (LT/RT on foot); dropped with `stop_aiming` on release.
     gun_held: bool,
     /// The last `aim_at`/`fire_at` answer, for the diag line.
@@ -891,12 +904,18 @@ impl State {
             last_spawn_try_ms: 0,
             last_menu_refresh_ms: 0,
             last_p2_connected: false,
-            last_p2_slot: None,
+            last_p2_source: None,
             last_distance_m: 0.0,
             tick_task: None,
 
-            pad_slot: None,
+            pads: Pads::new(),
+            pad_source: None,
             pad_seen_ms: 0,
+            claimed: None,
+            claim: Claim::default(),
+            auto_ambiguous: false,
+            pad_scan_ms: 0,
+            pad_pick_ms: 0,
             test_input: false,
             test_pad: None,
             test_pad_read_ms: 0,
@@ -909,7 +928,16 @@ impl State {
             melee_started_ms: 0,
             melee_until_ms: 0,
             melee_rearm: false,
+            melee_direct: false,
+            melee_check_ms: 0,
+            melee_target: None,
+            melee_logged: false,
             fire_orders: 0,
+            p2_last_shot: 0,
+            police: PoliceModels::default(),
+            police_engage_ms: 0,
+            rearm_ms: 0,
+            reticle: Reticle::new(),
             gun_held: false,
             gun_state: "-",
             stick_idle_since_ms: 0,
@@ -926,6 +954,8 @@ impl State {
         self.melee_started_ms = 0;
         self.melee_until_ms = 0;
         self.melee_rearm = false;
+        self.melee_direct = false;
+        self.melee_target = None;
         self.stick_idle_since_ms = 0;
         self.drive_ms = 0;
         self.drive_going = false;
@@ -970,9 +1000,10 @@ impl State {
     }
 
     fn status_summary(&self) -> String {
-        let pad_str = match (self.input_mode, self.last_p2_connected, self.last_p2_slot) {
+        let pad_str = match (self.input_mode, self.last_p2_connected, self.last_p2_source) {
             (P2InputMode::Keyboard, _, _) => String::from("Keyboard IJKL"),
-            (_, true, Some(slot)) => format!("Pad {} OK", slot + 1),
+            (_, true, Some(src)) => src.label(self.pads.make_of(src)),
+            (P2InputMode::Auto, false, _) if self.auto_ambiguous => String::from("P2: hold View/Share 1 s"),
             (_, false, _) => String::from("No P2 Pad"),
             _ => String::from("Ready"),
         };
@@ -999,6 +1030,11 @@ fn read_test_pad_file() -> Option<XInputGamepad> {
     Some(parse_test_pad(&String::from_utf8_lossy(&bytes)))
 }
 
+/// How often Auto looks over every source (reading empty XInput slots is slow), and how often new
+/// GameInput devices are looked for.
+const PAD_PICK_MS: u64 = 250;
+const PAD_SCAN_MS: u64 = 1_000;
+
 /// Polls Player 2's live input device according to `mode` (or the test pad, when the hook is on
 /// and its file exists).
 fn read_p2_controls(st: &mut State, now_ms: u64) -> P2Controls {
@@ -1012,32 +1048,87 @@ fn read_p2_controls(st: &mut State, now_ms: u64) -> P2Controls {
             st.test_pad = pad;
         }
         if let Some(pad) = st.test_pad {
-            return controls_from_xinput(&pad, 9);
+            return controls_from_pad(&pad, None);
         }
     }
-    if win32::focused_window().is_none() {
+    if st.input_mode == P2InputMode::Keyboard && win32::focused_window().is_none() {
         return P2Controls::default();
+    }
+    if st.input_mode != P2InputMode::Keyboard && now_ms.saturating_sub(st.pad_scan_ms) >= PAD_SCAN_MS {
+        st.pad_scan_ms = now_ms;
+        st.pads.scan();
     }
     match st.input_mode {
         P2InputMode::Keyboard => {
             let kb = read_game_keyboard();
             controls_from_keyboard(&kb)
         }
-        mode => {
-            let lost = now_ms.saturating_sub(st.pad_seen_ms) >= PAD_LOST_GRACE_MS;
-            let sticky = if mode == P2InputMode::Auto { st.pad_slot } else { None };
-            match poll_xinput_slot(mode, sticky, lost, win32::xinput_get_state) {
-                Some((slot, xs)) => {
-                    if st.pad_slot != Some(slot) {
-                        viper::log!("couch-coop: Player 2 pad on XInput slot {slot}");
-                    }
-                    st.pad_slot = Some(slot);
-                    st.pad_seen_ms = now_ms;
-                    controls_from_xinput(&xs.gamepad, slot)
-                }
-                None => P2Controls::default(),
+        P2InputMode::Device(src) => match st.pads.read(src) {
+            Some(pad) => controls_from_pad(&pad, Some(src)),
+            None => P2Controls::default(),
+        },
+        P2InputMode::Auto => read_auto(st, now_ms),
+    }
+}
+
+/// Auto: keeps reading Player 2's device and, a few times a second (or when it stops answering),
+/// looks over every source again.
+fn read_auto(st: &mut State, now_ms: u64) -> P2Controls {
+    if let Some(src) = st.claimed.or(st.pad_source) {
+        if now_ms.saturating_sub(st.pad_pick_ms) < PAD_PICK_MS {
+            if let Some(pad) = st.pads.read(src) {
+                st.pad_seen_ms = now_ms;
+                return controls_from_pad(&pad, Some(src));
             }
         }
+    }
+    st.pad_pick_ms = now_ms;
+    let (cands, controllers) = st.pads.candidates(now_ms);
+    let lost = now_ms.saturating_sub(st.pad_seen_ms) >= PAD_LOST_GRACE_MS;
+    if let Some(c) = st.claimed {
+        if !cands.iter().any(|x| x.source == c && x.connected) && lost {
+            viper::log!("couch-coop: claimed pad {c:?} gone");
+            st.claimed = None;
+        }
+    }
+    let pick = st.claimed.or_else(|| pick_auto(&cands, st.pad_source, lost, controllers));
+    st.auto_ambiguous = pick.is_none() && controllers >= 2;
+    if st.auto_ambiguous {
+        // Every pad looks like Player 1's (a runtime that gives the game all pads as player 1):
+        // Player 2 holds View / Share on their own pad for a second to take it.
+        let mut held = None;
+        for c in cands.iter().filter(|c| c.connected) {
+            if st.pads.read(c.source).is_some_and(|p| p.buttons & BTN_BACK != 0) {
+                held = Some(c.source);
+                break;
+            }
+        }
+        let claimed = match held {
+            Some(src) => st.claim.update(src, true, now_ms),
+            None => {
+                st.claim = Claim::default();
+                None
+            }
+        };
+        if let Some(src) = claimed {
+            viper::log!("couch-coop: Player 2 claimed {src:?}");
+            st.claimed = Some(src);
+            st.claim = Claim::default();
+        }
+    }
+    let Some(src) = st.claimed.or(pick) else {
+        return P2Controls::default();
+    };
+    match st.pads.read(src) {
+        Some(pad) => {
+            if st.pad_source != Some(src) {
+                viper::log!("couch-coop: Player 2 pad: {}", src.label(st.pads.make_of(src)));
+            }
+            st.pad_source = Some(src);
+            st.pad_seen_ms = now_ms;
+            controls_from_pad(&pad, Some(src))
+        }
+        None => P2Controls::default(),
     }
 }
 
@@ -1538,6 +1629,7 @@ fn stop_coop(g: &Game<'_>, st: &mut State, silent: bool, instant_cam: bool) {
             }
         }
     }
+    st.reticle.release(g);
     st.p2_spawned_by_us = false;
     st.gun_held = false;
     st.gun_state = "-";
@@ -1573,7 +1665,7 @@ fn coop_tick(g: &Game<'_>, st: &mut State) -> Result<()> {
     }
     let stick_idle_ms = if st.stick_idle_since_ms == 0 { 0 } else { now_ms - st.stick_idle_since_ms };
     st.last_p2_connected = controls.connected;
-    st.last_p2_slot = controls.source_slot;
+    st.last_p2_source = controls.source;
 
     // Update rising edges (only when no mod menu is open so Start/buttons don't clash).
     let rising = if menu_open {
@@ -1738,6 +1830,7 @@ fn coop_tick(g: &Game<'_>, st: &mut State) -> Result<()> {
     // Pause P2 gameplay actions while any VIper mod menu is open. A pad that is gone stops P2
     // where it is (before, its last walk order kept running).
     if menu_open || !controls.connected {
+        st.reticle.hide(g);
         if st.move_order.take().is_some() {
             let _ = p2.stand_still(None);
         }
@@ -1768,6 +1861,30 @@ fn coop_tick(g: &Game<'_>, st: &mut State) -> Result<()> {
     // 6. Melee in progress: let the strike play, then hand the ped back to the stick.
     if st.melee_until_ms != 0 {
         let elapsed = now_ms.saturating_sub(st.melee_started_ms);
+        if st.melee_direct && st.melee_check_ms != 0 && now_ms >= st.melee_check_ms {
+            // The game's melee task should be running by now; if it isn't, fight instead.
+            st.melee_check_ms = 0;
+            let started = melee::in_melee(g, &p2);
+            if !st.melee_logged || st.test_input {
+                st.melee_logged = true;
+                viper::log!("couch-coop: direct melee {}", if started { "started" } else { "didn't start: fight order instead" });
+            }
+            if !started {
+                st.melee_direct = false;
+                if let Some(t) = st.melee_target.and_then(|h| g.ped_from_handle(h)) {
+                    let _ = p2.fight(&t);
+                }
+            }
+        }
+        // B again during a melee: another strike, and more time.
+        if (rising & EDGE_CROUCH_MELEE) != 0 && on_foot {
+            if let Some(t) = st.melee_target.and_then(|h| g.ped_from_handle(h)) {
+                if st.melee_direct {
+                    let _ = melee::put_into_melee(g, &p2, &t);
+                }
+                st.melee_until_ms = now_ms + MELEE_WINDOW_MS;
+            }
+        }
         if now_ms >= st.melee_until_ms || (stick_moving && elapsed >= MELEE_STICK_CANCEL_MS) || !on_foot {
             end_melee(g, st, &p2);
         } else {
@@ -1787,12 +1904,22 @@ fn coop_tick(g: &Game<'_>, st: &mut State) -> Result<()> {
                 let _ = p2.holster_weapon();
                 st.melee_rearm = true;
             }
-            if p2.fight(&target).is_ok() {
+            // The game's own melee task first (a real strike at the target); a short fight order
+            // when the game has no such command.
+            let direct = melee::put_into_melee(g, &p2, &target).unwrap_or(false);
+            if direct || p2.fight(&target).is_ok() {
+                st.melee_direct = direct;
+                st.melee_check_ms = if direct { now_ms + MELEE_CHECK_MS } else { 0 };
+                st.melee_target = target.handle().ok();
                 st.melee_started_ms = now_ms;
                 st.melee_until_ms = now_ms + MELEE_WINDOW_MS;
                 st.move_order = None;
+                if is_cop(g, st, &target) {
+                    report_crime(g, &p1, Crime::AttackedCop);
+                    let _ = target.fight(&p2);
+                }
                 if st.test_input {
-                    viper::log!("couch-coop: P2 melee on ped {:#x}", target.entity().address());
+                    viper::log!("couch-coop: P2 melee on ped {:#x} (direct={direct})", target.entity().address());
                 }
                 return Ok(());
             }
@@ -1852,7 +1979,17 @@ fn coop_tick(g: &Game<'_>, st: &mut State) -> Result<()> {
         // The gun task holds the aim pose; rounds go straight through the weapon (the game's AI
         // gun task aims for a scripted ped but doesn't pull the trigger).
         let r = p2.aim_at(aim_point);
-        if firing && r == Ok(GunTask::Ready) && now_ms.saturating_sub(st.fire_ms) >= FIRE_REISSUE_MS {
+        if r.is_err() && now_ms.saturating_sub(st.rearm_ms) >= REARM_MS {
+            // Empty hands (the weapon wasn't drawn, or the game put it away): draw it again.
+            st.rearm_ms = now_ms;
+            equip_p2_weapon_slot(g, &p2, st.weapon_slot, false);
+        }
+        if r != Ok(GunTask::Ready) {
+            // Until the gun task runs, at least face where P2 aims.
+            let _ = p2.set_heading(st.p2_aim_yaw);
+        }
+        // Rounds don't need the gun task (they go through the weapon), only a gun in hand.
+        if firing && r.is_ok() && now_ms.saturating_sub(st.fire_ms) >= FIRE_REISSUE_MS {
             match p2.fire_round_at(aim_point) {
                 Ok(true) => {
                     st.fire_ms = now_ms;
@@ -1892,6 +2029,28 @@ fn coop_tick(g: &Game<'_>, st: &mut State) -> Result<()> {
             st.fire_orders = st.fire_orders.wrapping_add(1);
         }
     }
+
+    // Reticle: where P2 aims, and the locked target.
+    let mut marks: Vec<(Mark, Vec3)> = Vec::new();
+    if wants_aim || firing {
+        marks.push((Mark::Reticle, aim_point));
+        if let Some((t, _)) = &aim_assist {
+            if let Ok(tp) = t.position() {
+                marks.push((Mark::Locked, tp + Vec3::new(0.0, 0.0, 0.35)));
+            }
+        }
+    } else if on_foot && !armed {
+        let facing = p2.heading().unwrap_or(st.p2_aim_yaw);
+        if let Some(t) = find_melee_target(g, p1_addr, p2_addr, p2_pos, facing) {
+            if let Ok(tp) = t.position() {
+                marks.push((Mark::InReach, tp + Vec3::new(0.0, 0.0, 0.35)));
+            }
+        }
+    }
+    st.reticle.draw(g, &marks);
+
+    // Police: P2's shots are the team's crimes; cops near P2 fight her while the team is wanted.
+    police_tick(g, st, &p1, &p2, p2_pos, aim_assist.as_ref().map(|(t, _)| t), now_ms);
 
     // 10. P2 On-Foot Locomotion (Left Stick / IJKL relative to shared/rendered camera).
     if !on_foot {
@@ -1971,6 +2130,99 @@ fn coop_tick(g: &Game<'_>, st: &mut State) -> Result<()> {
     Ok(())
 }
 
+/// How often empty hands are given P2's weapon again while P2 aims.
+const REARM_MS: u64 = 1_500;
+
+/// Whether `ped` is law enforcement: a police model, or in a police vehicle.
+fn is_cop(g: &Game<'_>, st: &mut State, ped: &Ped<'_>) -> bool {
+    if ped.model().is_ok_and(|m| police::LAW_MODELS.contains(&m.hash())) {
+        return true;
+    }
+    if !st.police.filled {
+        st.police.filled = true;
+        for vm in g.vehicle_models() {
+            if police::is_police_vehicle_name(&vm.label()) {
+                st.police.vehicles.insert(vm.model.hash());
+            }
+        }
+    }
+    ped.vehicle()
+        .ok()
+        .flatten()
+        .and_then(|v| v.model().ok())
+        .is_some_and(|m| st.police.vehicles.contains(&m.hash()))
+}
+
+/// Raises the team's (Player 1's) wanted level for a crime of Player 2's, as far as the game allows
+/// (never above its current maximum, so "never wanted" and wanted-level cheats are kept).
+fn report_crime(g: &Game<'_>, p1: &viper::Player<'_>, crime: Crime) {
+    let current = p1.wanted_level().unwrap_or(0);
+    let ignored = p1.ignored_by_police().unwrap_or(false);
+    if let Some(level) = police::raised_level(current, g.max_wanted_level(), ignored, crime) {
+        if p1.set_wanted_level(level).is_ok() {
+            viper::log!("couch-coop: Player 2 {crime:?}: wanted level {current} -> {level}");
+        }
+    }
+}
+
+fn police_tick(
+    g: &Game<'_>,
+    st: &mut State,
+    p1: &viper::Player<'_>,
+    p2: &Ped<'_>,
+    p2_pos: Vec3,
+    aim_target: Option<&Ped<'_>>,
+    now_ms: u64,
+) {
+    let shot = p2.last_fired_ms().unwrap_or(0);
+    if shot != 0 && shot != st.p2_last_shot {
+        st.p2_last_shot = shot;
+        if let Some(t) = aim_target.filter(|t| is_cop(g, st, t)) {
+            report_crime(g, p1, Crime::AttackedCop);
+            let _ = t.fight(p2);
+        } else {
+            let p2_addr = p2.entity().address();
+            let witness = g
+                .peds_near(p2_pos, police::WITNESS_RADIUS_M)
+                .into_iter()
+                .filter(|c| c.entity().address() != p2_addr && c.is_alive())
+                .any(|c| is_cop(g, st, &c));
+            if witness {
+                report_crime(g, p1, Crime::ShotsNearCops);
+            }
+        }
+    }
+    if now_ms.saturating_sub(st.police_engage_ms) < police::ENGAGE_EVERY_MS {
+        return;
+    }
+    st.police_engage_ms = now_ms;
+    if p1.wanted_level().unwrap_or(0) == 0 {
+        return;
+    }
+    let Ok(p1_pos) = p1.position() else { return };
+    let p2_addr = p2.entity().address();
+    let mut sent = 0;
+    for c in g.peds_near(p2_pos, police::ENGAGE_RADIUS_M) {
+        if sent >= police::ENGAGE_MAX {
+            break;
+        }
+        if c.entity().address() == p2_addr || !c.is_alive() || !is_cop(g, st, &c) {
+            continue;
+        }
+        let Ok(cp) = c.position() else { continue };
+        if cp.distance(p2_pos) > cp.distance(p1_pos) {
+            continue;
+        }
+        let fighting = c.task_of(TaskKind::FIGHT).map(|t| t.status(g).is_active()).unwrap_or(false);
+        if !fighting && c.fight(p2).is_ok() {
+            sent += 1;
+        }
+    }
+    if sent > 0 && st.test_input {
+        viper::log!("couch-coop: {sent} cop(s) sent after Player 2");
+    }
+}
+
 /// Player 2 at the wheel: RT is the throttle (how fast), the left stick steers (the point ahead
 /// turns with it). Without RT the car is brought to a stop once.
 fn drive_p2_vehicle(st: &mut State, p2: &Ped<'_>, v: &Vehicle<'_>, c: &P2Controls, now_ms: u64) {
@@ -2012,9 +2264,14 @@ fn drive_order(pos: Vec3, heading: f32, steer: f32, rt: f32) -> (Vec3, f32) {
 
 /// Ends a melee order: the fight task goes, the gun comes back if it was put away for the strike.
 fn end_melee(g: &Game<'_>, st: &mut State, p2: &Ped<'_>) {
-    if let Ok(h) = p2.handle() {
+    if st.melee_direct {
+        // The game's melee task is a scripted task of its own kind: clear it.
+        let _ = p2.clear_tasks();
+    } else if let Ok(h) = p2.handle() {
         Task::new(h, TaskKind::FIGHT).cancel(g);
     }
+    st.melee_direct = false;
+    st.melee_target = None;
     let _ = p2.stand_still(None);
     if st.melee_rearm {
         if let Some(w) = find_weapon_for_slot(g, st.weapon_slot) {
@@ -2115,6 +2372,15 @@ fn log_p2_diag(g: &Game<'_>, st: &mut State, p2: &Ped<'_>, p2_pos: Vec3, c: &P2C
         p2.health().unwrap_or(-1),
     );
     st.ticks = 0;
+    viper::log!(
+        "couch-coop: pads gi={:?} p1={:?} src={:?} claimed={:?} ambiguous={} wanted={}",
+        st.pads.gi_devices.iter().map(|d| d.1).collect::<Vec<_>>(),
+        st.pads.p1_devices.as_ref().map(|v| v.len()),
+        st.pad_source,
+        st.claimed,
+        st.auto_ambiguous,
+        g.player().and_then(|p| p.wanted_level()).unwrap_or(99),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2135,8 +2401,8 @@ impl CoopMenu {
             Row::toggle("Couch Co-op", st.active)
                 .description("Start or stop 2-player local co-op (also Alt+C or P2 Start button)."),
             Row::action("P2 Input")
-                .detail(st.input_mode.label())
-                .description("Select Controller #2–#4 via XInput, Auto, or Keyboard (IJKL + U/O/H/P)."),
+                .detail(st.input_mode.label(&st.pads))
+                .description("Auto takes the first controller that isn't Player 1's (Xbox, PlayStation or any other pad). Or pick one, or Keyboard (IJKL + U/O/H/P)."),
             Row::action("Camera Mode")
                 .detail(st.camera_mode.label())
                 .description("Dynamic Shared frames both players San Andreas-style; Follow P1 keeps native cam."),
@@ -2218,6 +2484,8 @@ impl MenuHandler for CoopMenu {
                     ROW_P2_INPUT => {
                         st.input_mode = st.input_mode.next();
                         st.edges.reset();
+                        st.pad_source = None;
+                        st.claimed = None;
                         st.save_settings(g);
                     }
                     ROW_CAMERA_MODE => {
@@ -2470,8 +2738,8 @@ mod tests {
             thumb_rx: 0,
             thumb_ry: 0,
         };
-        let c = controls_from_xinput(&pad, 1);
-        assert!(c.connected && c.source_slot == Some(1));
+        let c = controls_from_pad(&pad, Some(Source::XInput(1)));
+        assert!(c.connected && c.source == Some(Source::XInput(1)));
         assert!(c.sprint_held);
         assert!(approx(c.rt, 1.0, 1e-4));
         assert!(approx(c.move_y, 1.0, 1e-3));
@@ -2487,31 +2755,21 @@ mod tests {
     }
 
     #[test]
-    fn auto_slot_prefers_pad2_then_falls_back_to_pad1() {
-        let dummy = XInputState::default();
-        // Both Pad 1 (0) and Pad 2 (1) connected -> picks Pad 2 (1)
-        let got = poll_xinput_slot(P2InputMode::Auto, None, true, |s| (s == 0 || s == 1).then_some(dummy));
-        assert_eq!(got.map(|(s, _)| s), Some(1));
-        // Only Pad 1 (0) connected -> falls back to Pad 1 (0)
-        let got = poll_xinput_slot(P2InputMode::Auto, None, true, |s| (s == 0).then_some(dummy));
-        assert_eq!(got.map(|(s, _)| s), Some(0));
-        // Explicit Pad 3 (2) ignores Pad 2 (1)
-        let got = poll_xinput_slot(P2InputMode::Pad3, None, true, |s| (s == 1).then_some(dummy));
-        assert!(got.is_none());
-    }
-
-    #[test]
-    fn auto_slot_sticks_to_player2_pad_through_dropped_reads() {
-        let dummy = XInputState::default();
-        // P2 was on slot 2 and still answers: kept even though slot 1 answers too.
-        let got = poll_xinput_slot(P2InputMode::Auto, Some(2), false, |s| (s == 1 || s == 2).then_some(dummy));
-        assert_eq!(got.map(|(s, _)| s), Some(2));
-        // One dropped read of slot 1 inside the grace time: never Player 1's slot 0 instead.
-        let got = poll_xinput_slot(P2InputMode::Auto, Some(1), false, |s| (s == 0).then_some(dummy));
-        assert!(got.is_none());
-        // Gone for longer than the grace time: scans again.
-        let got = poll_xinput_slot(P2InputMode::Auto, Some(1), true, |s| (s == 0).then_some(dummy));
-        assert_eq!(got.map(|(s, _)| s), Some(0));
+    fn input_modes_keep_old_settings_and_round_trip() {
+        // 0.1.x stored 0 Auto, 1-3 XInput controllers 2-4, 4 Keyboard.
+        assert_eq!(P2InputMode::from_idx(0), P2InputMode::Auto);
+        assert_eq!(P2InputMode::from_idx(1), P2InputMode::Device(Source::XInput(1)));
+        assert_eq!(P2InputMode::from_idx(3), P2InputMode::Device(Source::XInput(3)));
+        assert_eq!(P2InputMode::from_idx(4), P2InputMode::Keyboard);
+        assert_eq!(P2InputMode::from_idx(99), P2InputMode::Auto);
+        for m in P2InputMode::ALL {
+            assert_eq!(P2InputMode::from_idx(m.as_idx()), m, "{m:?}");
+        }
+        let mut m = P2InputMode::Auto;
+        for _ in 0..P2InputMode::ALL.len() {
+            m = m.next();
+        }
+        assert_eq!(m, P2InputMode::Auto, "cycles through every mode");
     }
 
     #[test]
@@ -2522,7 +2780,7 @@ mod tests {
         assert_eq!(pad.right_trigger, 255);
         assert_eq!(pad.left_trigger, 0);
         assert_eq!(pad.buttons, BTN_B | BTN_LB);
-        let c = controls_from_xinput(&pad, 9);
+        let c = controls_from_pad(&pad, None);
         assert!(approx(c.move_y, 1.0, 1e-3) && approx(c.rt, 1.0, 1e-4));
         assert_eq!(c.edge_bits, EDGE_CROUCH_MELEE | EDGE_REGROUP);
         assert_eq!(parse_test_pad(""), XInputGamepad::default());

@@ -1,6 +1,6 @@
 # Couch Co-op
 
-San Andreas-style shared-screen 2-player local co-op for GTA VI! Player 2 controls Jason/Lucia using a 2nd XInput controller (or Keyboard IJKL fallback) with full movement, sprinting, aiming/shooting, melee, weapon cycling, vehicle sharing + drive-bys, dynamic San Andreas shared camera framing, Auto-Revive/Invincible modes, friendly-fire toggle, and drop-in/drop-out via Alt+C or Controller #2 Start.
+San Andreas-style shared-screen 2-player local co-op for GTA VI! Player 2 controls Jason/Lucia using a 2nd controller of any kind: Xbox, PlayStation/DualSense or one of each (or Keyboard IJKL fallback) with full movement, sprinting, aiming/shooting with an on-screen aim reticle and target lock, real melee strikes, a shared wanted level (cops chase and fight Player 2 too), weapon cycling, vehicle sharing + drive-bys, dynamic San Andreas shared camera framing, Auto-Revive/Invincible modes, friendly-fire toggle, and drop-in/drop-out via Alt+C or Controller #2 Start.
 
 A [VIper](https://github.com/viper-community/viper) mod for GTA VI. Install it from the mod store
 in the VIper launcher.

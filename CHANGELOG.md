@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.1.7
+
+- **Mixed controllers work.** Player 2 can now use a PlayStation controller (DualSense, native or
+  through DualSense Options) next to an Xbox controller, either way round. Before, Player 2 was
+  only read from Xbox-style (XInput) controllers, so with one of each Jason spawned but never moved.
+  "P2 Input" lists every controller the game sees; **Auto** takes the first one that isn't Player
+  1's (preferring the one that's being used). If Auto can't tell them apart, Player 2 holds
+  **View / Share** on their own controller for a second to take it. Two PlayStation controllers
+  should work the same way. Tested on our test setup, not yet on every controller pair: tell us in
+  the Discord thread how yours work.
+- **Aim reticle.** While Player 2 aims (LT) or fires, a blue crosshair shows where their gun points
+  and red brackets mark the target the aim locked on. With empty hands, amber brackets mark the
+  person Player 2 would punch.
+- **Aiming is reliable.** Player 2's gun is drawn again whenever their hands are empty (the gun
+  often wasn't drawn after Player 2 joined, so LT did nothing), and RT fires straight away instead
+  of waiting several seconds for the aim pose.
+- **Real melee.** B puts Player 2 into the game's own melee against the person in front: proper
+  punches and kicks. Press B again to keep fighting; move the stick to stop.
+- **The police see Player 2.** Player 2's crimes count for the team: firing near cops gives a
+  wanted level, attacking a cop gives two stars, and that cop fights back. While you're wanted,
+  cops near Player 2 go after her. "Never wanted" and wanted-level cheats are respected.
+- Same keys and settings as before (your P2 Input choice is kept). VIper ac1a9aae: mod menus open on an L3 + R3 hold, a tap stays the game's focus mode.
+
 ## v0.1.6
 
 - **Controller menus work alongside every other mod**: **L3 + R3** opens the newest mod's "VIper Mods" picker even when older mods are installed, and while any mod menu is open the game gets no controller or menu-key input at all (B no longer punches, D-pad up no longer opens the phone) until you let go of the buttons. Native DualSense under every runtime, LARP included (VIper 707533a1).
