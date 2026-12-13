@@ -223,14 +223,39 @@ impl P2InputMode {
         }
     }
 
+    #[cfg(test)]
     fn next(self) -> Self {
         let at = Self::ALL.iter().position(|&m| m == self).unwrap_or(0);
         Self::ALL[(at + 1) % Self::ALL.len()]
     }
 
+    /// Available `P2 Input` options in menu order: `Auto`, only currently connected controllers
+    /// (plus `current` if it was a manually saved disconnected slot so cycling moves off it cleanly),
+    /// and `Keyboard (IJKL)`.
+    fn available_modes(current: Self, connected: &[Source]) -> Vec<Self> {
+        let mut out = Vec::new();
+        out.push(Self::Auto);
+        for &m in &Self::ALL {
+            if let Self::Device(src) = m {
+                if connected.contains(&src) || m == current {
+                    out.push(m);
+                }
+            }
+        }
+        out.push(Self::Keyboard);
+        out
+    }
+
+    /// Cycles through connected input modes only (skipping disconnected controller slots).
+    fn next_connected(self, connected: &[Source]) -> Self {
+        let modes = Self::available_modes(self, connected);
+        let at = modes.iter().position(|&m| m == self).unwrap_or(0);
+        modes[(at + 1) % modes.len()]
+    }
+
     fn label(self, pads: &Pads) -> String {
         match self {
-            Self::Auto => String::from("Auto (first pad that isn't P1's)"),
+            Self::Auto => String::from("Auto (2nd pad, or only pad for K&M)"),
             Self::Device(s) => s.label(pads.make_of(s)),
             Self::Keyboard => String::from("Keyboard (IJKL)"),
         }
@@ -915,6 +940,8 @@ struct State {
 
     /// Every pad source (GameInput devices, the game's users, XInput).
     pads: Pads,
+    /// Currently connected controller sources (used to skip disconnected slots in `P2 Input`).
+    connected_sources: Vec<Source>,
     /// Auto mode: the device Player 2's pad answered on, and when it last answered.
     pad_source: Option<Source>,
     pad_seen_ms: u64,
@@ -1007,6 +1034,7 @@ impl State {
             tick_task: None,
 
             pads: Pads::new(),
+            connected_sources: Vec::new(),
             pad_source: None,
             pad_seen_ms: 0,
             claimed: None,
@@ -1103,6 +1131,61 @@ impl State {
         save_block_p2_toml(self.block_p2_from_p1);
     }
 
+    fn p1_block_controller_count(&self) -> usize {
+        if self.pads.last_controller_count > 0 {
+            self.pads.last_controller_count
+        } else {
+            self.pads
+                .p1_devices
+                .as_ref()
+                .map_or(self.pads.gi_devices.len(), |v| v.len())
+        }
+    }
+
+    /// Computes what `SuppressTarget` applies during gameplay (`menu_open = false`), for live UI
+    /// status display while the player is inspecting the menu.
+    fn p1_block_preview_target(&self) -> SuppressTarget {
+        let p2_src = effective_p2_source(self.input_mode, self.last_p2_source, self.pad_source, self.claimed);
+        pads::resolve_suppress_target(
+            self.block_p2_from_p1,
+            self.active,
+            false,
+            self.input_mode == P2InputMode::Keyboard,
+            p2_src,
+            &self.pads.gi_devices,
+            self.pads.p1_devices.as_deref(),
+            self.p1_block_controller_count(),
+        )
+    }
+
+    /// Live right-column status for the `Block P2 Pad from P1` menu row.
+    fn p1_block_detail(&self) -> String {
+        if !self.block_p2_from_p1 {
+            return String::from("Off");
+        }
+        if self.input_mode == P2InputMode::Keyboard {
+            return String::from("On (P2 is Keyboard)");
+        }
+        let p2_src = effective_p2_source(self.input_mode, self.last_p2_source, self.pad_source, self.claimed);
+        if matches!(p2_src, Some(Source::GameUser(_))) {
+            return String::from("On (already separate user)");
+        }
+        if !self.active {
+            return match p2_src {
+                Some(src) => format!("On (will block {})", src.label(self.pads.make_of(src))),
+                None => String::from("On (waiting for pad)"),
+            };
+        }
+        if self.p1_block_preview_target() != SuppressTarget::None {
+            match p2_src {
+                Some(src) => format!("On (blocking {})", src.label(self.pads.make_of(src))),
+                None => String::from("On (blocking P2 pad)"),
+            }
+        } else {
+            String::from("On (waiting for pad)")
+        }
+    }
+
     fn status_summary(&self) -> String {
         let pad_str = match (self.input_mode, self.last_p2_connected, self.last_p2_source) {
             (P2InputMode::Keyboard, _, _) => String::from("Keyboard IJKL"),
@@ -1119,7 +1202,10 @@ impl State {
         } else {
             String::from("Spawning P2...")
         };
-        let block_tag = if self.block_p2_from_p1 && self.last_p1_block_target != SuppressTarget::None {
+        let block_tag = if self.block_p2_from_p1
+            && (self.last_p1_block_target != SuppressTarget::None
+                || self.p1_block_preview_target() != SuppressTarget::None)
+        {
             " · P1 blocked"
         } else {
             ""
@@ -1128,17 +1214,26 @@ impl State {
     }
 }
 
+/// Refreshes connected controller sources (used on menu open and when cycling `P2 Input`,
+/// even if the player was previously on `Keyboard (IJKL)`).
+fn refresh_connected_sources(st: &mut State, now_ms: u64) {
+    st.pads.scan();
+    st.pad_scan_ms = now_ms;
+    let (cands, _) = st.pads.candidates(now_ms);
+    st.connected_sources = cands
+        .iter()
+        .filter(|c| c.connected)
+        .map(|c| c.source)
+        .collect();
+}
+
 /// Synchronizes the `Pad_Update` P1-suppression hook with the current co-op / menu / P2 pad state.
 fn sync_p1_block(st: &mut State, menu_open: bool) {
     if st.block_p2_from_p1 && !pads::p1_block_hook_installed() {
         let _ = pads::install_p1_block_hook();
     }
     let p2_src = effective_p2_source(st.input_mode, st.last_p2_source, st.pad_source, st.claimed);
-    let controllers = st
-        .pads
-        .last_controller_count
-        .max(st.pads.gi_devices.len())
-        .max(st.pads.p1_devices.as_ref().map_or(0, |v| v.len()));
+    let controllers = st.p1_block_controller_count();
     let target = pads::resolve_suppress_target(
         st.block_p2_from_p1,
         st.active,
@@ -1224,6 +1319,11 @@ fn read_auto(st: &mut State, now_ms: u64) -> P2Controls {
     }
     st.pad_pick_ms = now_ms;
     let (cands, controllers) = st.pads.candidates(now_ms);
+    st.connected_sources = cands
+        .iter()
+        .filter(|c| c.connected)
+        .map(|c| c.source)
+        .collect();
     let lost = now_ms.saturating_sub(st.pad_seen_ms) >= PAD_LOST_GRACE_MS;
     if let Some(c) = st.claimed {
         if !cands.iter().any(|x| x.source == c && x.connected) && lost {
@@ -2552,9 +2652,10 @@ impl CoopMenu {
                 .description("Start or stop 2-player local co-op (also Alt+C or P2 Start button)."),
             Row::action("P2 Input")
                 .detail(st.input_mode.label(&st.pads))
-                .description("Auto takes the first controller that isn't Player 1's (Xbox, PlayStation or any other pad). Or pick one, or Keyboard (IJKL + U/O/H/P)."),
-            Row::toggle("Block P2 Pad from P1", st.block_p2_from_p1)
-                .description("Stops P2's controller from also controlling P1 (for Keyboard & Mouse + 1 Pad, or 2-pad setups where both pads drive P1). Keeps K&M and P1's own pad working."),
+                .description("Auto works with 2 pads OR 1 pad + Keyboard & Mouse. Cycles connected pads and Keyboard (IJKL)."),
+            Row::action("Block P2 Pad from P1")
+                .detail(st.p1_block_detail())
+                .description("For Keyboard & Mouse + 1 Controller (or 2 pads sharing P1): stops P2's controller from moving P1 while keeping K&M and P1's own pad working. Leave P2 Input on Auto or Controller #1."),
             Row::action("Camera Mode")
                 .detail(st.camera_mode.label())
                 .description("Dynamic Shared frames both players San Andreas-style; Follow P1 keeps native cam."),
@@ -2592,8 +2693,9 @@ impl CoopMenu {
 }
 
 impl MenuHandler for CoopMenu {
-    fn open(&mut self, _g: &Game) -> Result<Page> {
-        let st = self.state.borrow();
+    fn open(&mut self, g: &Game) -> Result<Page> {
+        let mut st = self.state.borrow_mut();
+        refresh_connected_sources(&mut st, g.now_ms());
         Ok(Page::new(
             PAGE_MAIN,
             format!("Couch Co-op v{MOD_VERSION}"),
@@ -2612,15 +2714,6 @@ impl MenuHandler for CoopMenu {
                         } else {
                             stop_coop(g, &mut st, false, false);
                         }
-                    }
-                    ROW_BLOCK_P2_FROM_P1 => {
-                        st.block_p2_from_p1 = on;
-                        st.toml_block_p2_from_p1 = Some(on);
-                        if on && pads::install_p1_block_hook() == HookInstall::Failed {
-                            let _ = g.notify("Block P2 Pad from P1 isn't supported on this game build.");
-                        }
-                        sync_p1_block(&mut st, true);
-                        st.save_settings(g);
                     }
                     ROW_FRIENDLY_FIRE => {
                         st.friendly_fire = on;
@@ -2643,11 +2736,48 @@ impl MenuHandler for CoopMenu {
                 let mut st = self.state.borrow_mut();
                 match row {
                     ROW_P2_INPUT => {
-                        st.input_mode = st.input_mode.next();
+                        let now = g.now_ms();
+                        refresh_connected_sources(&mut st, now);
+                        st.input_mode = st.input_mode.next_connected(&st.connected_sources);
                         st.edges.reset();
                         st.pad_source = None;
                         st.claimed = None;
                         st.last_p2_source = None;
+                        st.last_p2_connected = false;
+                        match st.input_mode {
+                            P2InputMode::Keyboard => {
+                                st.last_p2_connected = true;
+                            }
+                            P2InputMode::Device(src) => {
+                                if st.pads.read(src).is_some() {
+                                    st.last_p2_connected = true;
+                                    st.last_p2_source = Some(src);
+                                }
+                            }
+                            P2InputMode::Auto => {
+                                let c = read_auto(&mut st, now);
+                                st.last_p2_connected = c.connected;
+                                st.last_p2_source = c.source;
+                            }
+                        }
+                        viper::log!(
+                            "couch-coop: P2 Input -> {} ({:?})",
+                            st.input_mode.label(&st.pads),
+                            st.input_mode
+                        );
+                        sync_p1_block(&mut st, true);
+                        st.save_settings(g);
+                    }
+                    ROW_BLOCK_P2_FROM_P1 => {
+                        st.block_p2_from_p1 = !st.block_p2_from_p1;
+                        st.toml_block_p2_from_p1 = Some(st.block_p2_from_p1);
+                        viper::log!(
+                            "couch-coop: Block P2 Pad from P1 -> {}",
+                            if st.block_p2_from_p1 { "On" } else { "Off" }
+                        );
+                        if st.block_p2_from_p1 && pads::install_p1_block_hook() == HookInstall::Failed {
+                            let _ = g.notify("Block P2 Pad from P1 isn't supported on this game build.");
+                        }
                         sync_p1_block(&mut st, true);
                         st.save_settings(g);
                     }
@@ -3093,31 +3223,89 @@ mod tests {
         sync_p1_block(&mut st, false);
         assert_eq!(st.last_p1_block_target, SuppressTarget::None);
 
-        // Co-op active, menu closed -> suppresses 0xCAFE and shows tag in status.
+        // Co-op active, menu closed -> 1-controller K&M + 1 Pad uses AllUser0 and shows tag in status.
         st.active = true;
         sync_p1_block(&mut st, false);
-        assert_eq!(st.last_p1_block_target, SuppressTarget::Device(0xCAFE));
+        assert_eq!(st.last_p1_block_target, SuppressTarget::AllUser0);
         assert!(st.status_summary().contains("P1 blocked"));
+        assert_eq!(st.p1_block_detail(), "On (blocking Controller #1 (Xbox))");
 
-        // Menu opens -> immediately releases suppression so menus work cleanly.
+        // Menu opens -> immediately releases live suppression so menus work cleanly, while UI
+        // preview still tells the player it will block Controller #1 once the menu closes.
         sync_p1_block(&mut st, true);
         assert_eq!(st.last_p1_block_target, SuppressTarget::None);
+        assert_eq!(st.p1_block_detail(), "On (blocking Controller #1 (Xbox))");
 
         // Menu closes -> re-engages suppression.
         sync_p1_block(&mut st, false);
-        assert_eq!(st.last_p1_block_target, SuppressTarget::Device(0xCAFE));
+        assert_eq!(st.last_p1_block_target, SuppressTarget::AllUser0);
 
-        // Switch P2 to Keyboard (IJKL) -> releases suppression immediately.
+        // Switch P2 to Keyboard (IJKL) while Co-op stays active -> releases suppression immediately.
         st.input_mode = P2InputMode::Keyboard;
         st.last_p2_source = None;
         sync_p1_block(&mut st, false);
         assert_eq!(st.last_p1_block_target, SuppressTarget::None);
+        assert_eq!(st.p1_block_detail(), "On (P2 is Keyboard)");
 
-        // Switch back to Auto, then disable toggle -> stays released.
-        st.input_mode = P2InputMode::Auto;
+        // Dynamically switch P2 back to Controller #1 without restarting Co-op -> re-engages immediately!
+        st.input_mode = P2InputMode::Device(Source::GameInput(0));
         st.last_p2_source = Some(Source::GameInput(0));
+        sync_p1_block(&mut st, false);
+        assert_eq!(st.last_p1_block_target, SuppressTarget::AllUser0);
+        assert_eq!(st.p1_block_detail(), "On (blocking Controller #1 (Xbox))");
+
+        // Add a 2nd controller merged into User 0: switches to exact Device(ptr) isolation for P2 only!
+        st.pads.gi_devices.push((0xBEEF, pads::Make::PlayStation));
+        st.pads.p1_devices = Some(vec![0xCAFE, 0xBEEF]);
+        st.pads.last_controller_count = 2;
+        st.input_mode = P2InputMode::Device(Source::GameInput(1));
+        st.last_p2_source = Some(Source::GameInput(1));
+        sync_p1_block(&mut st, false);
+        assert_eq!(st.last_p1_block_target, SuppressTarget::Device(0xBEEF));
+        assert_eq!(st.p1_block_detail(), "On (blocking Controller #2 (PlayStation))");
+
+        // Disable toggle -> stays released and shows Off.
         st.block_p2_from_p1 = false;
         sync_p1_block(&mut st, false);
         assert_eq!(st.last_p1_block_target, SuppressTarget::None);
+        assert_eq!(st.p1_block_detail(), "Off");
+    }
+
+    #[test]
+    fn p2_input_connected_only_cycling_skips_disconnected_slots() {
+        // No controllers connected -> cycles only Auto <-> Keyboard.
+        assert_eq!(
+            P2InputMode::available_modes(P2InputMode::Auto, &[]),
+            vec![P2InputMode::Auto, P2InputMode::Keyboard],
+        );
+        assert_eq!(P2InputMode::Auto.next_connected(&[]), P2InputMode::Keyboard);
+        assert_eq!(P2InputMode::Keyboard.next_connected(&[]), P2InputMode::Auto);
+
+        // Single GameInput controller (Anna's Switch Pro / Moonlight + K&M setup): only 3 entries!
+        let one_pad = [Source::GameInput(0)];
+        assert_eq!(
+            P2InputMode::available_modes(P2InputMode::Auto, &one_pad),
+            vec![
+                P2InputMode::Auto,
+                P2InputMode::Device(Source::GameInput(0)),
+                P2InputMode::Keyboard,
+            ],
+        );
+        let m1 = P2InputMode::Auto.next_connected(&one_pad);
+        assert_eq!(m1, P2InputMode::Device(Source::GameInput(0)));
+        let m2 = m1.next_connected(&one_pad);
+        assert_eq!(m2, P2InputMode::Keyboard);
+        let m3 = m2.next_connected(&one_pad);
+        assert_eq!(m3, P2InputMode::Auto);
+
+        // Saved disconnected slot moves cleanly to Keyboard -> Auto and never revisits the disconnected slot.
+        let saved_dead = P2InputMode::Device(Source::GameUser(2));
+        let next = saved_dead.next_connected(&one_pad);
+        assert_eq!(next, P2InputMode::Keyboard);
+        assert!(!P2InputMode::available_modes(next, &one_pad).contains(&saved_dead));
+
+        // Auto label makes 1-pad K&M support explicit.
+        let pads = Pads::new();
+        assert!(P2InputMode::Auto.label(&pads).contains("K&M"));
     }
 }

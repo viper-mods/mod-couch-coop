@@ -110,12 +110,16 @@ pub struct Cand {
 /// known not to be player 1's, and, when only one controller is there at all (player 1 on mouse and
 /// keyboard), that controller.
 pub fn pick_auto(cands: &[Cand], sticky: Option<Source>, sticky_lost: bool, controllers: usize) -> Option<Source> {
-    let eligible = |c: &Cand| c.connected && c.owner != Owner::Player1;
+    // When only one controller is connected (Keyboard & Mouse + 1 Pad), GTA VI also routes that
+    // single controller to User 0 before blocking engages, so Mirror marks it `Owner::Player1`.
+    // Never disqualify or drop the only controller on that basis.
+    let eligible = |c: &Cand| c.connected && (controllers <= 1 || c.owner != Owner::Player1);
     if let Some(s) = sticky {
         if let Some(c) = cands.iter().find(|c| c.source == s && eligible(c)) {
-            // A pad that never showed input (a runtime's keyboard stand-in pad, say) gives way to
-            // one that does.
-            let livelier = cands.iter().any(|o| o.source != s && eligible(o) && o.active_ms > c.active_ms && c.active_ms == 0);
+            // In multi-pad setups, a pad that never showed input (a runtime's keyboard stand-in
+            // pad, say) gives way to one that does.
+            let livelier = controllers > 1
+                && cands.iter().any(|o| o.source != s && eligible(o) && o.active_ms > c.active_ms && c.active_ms == 0);
             if !livelier {
                 return Some(s);
             }
@@ -645,8 +649,9 @@ pub enum SuppressTarget {
     /// Neutralize only this specific `IGameInputDevice*` pointer (leaves P1's controller and K&M
     /// completely untouched).
     Device(usize),
-    /// Neutralize every device reading inside `Pad_Update` (used only in 1-controller K&M + 1 Pad
-    /// setups when P2 is reading via `XInput(0)` and no `IGameInputDevice*` pointer is known yet).
+    /// Neutralize every device reading inside `Pad_Update` (used in 1-controller K&M + 1 Pad
+    /// setups so virtual/Moonlight/Vodka GameInput wrappers or mid-session reconnects can never
+    /// leak P2 input into P1 through a device-pointer mismatch, while `viper_kbm` keeps working).
     AllUser0,
 }
 
@@ -676,28 +681,28 @@ pub fn resolve_suppress_target(
     let Some(src) = p2_source else {
         return SuppressTarget::None;
     };
+    let single_pad = controller_count <= 1 && p1_devices.is_none_or(|p1| p1.len() <= 1);
     match src {
-        Source::GameInput(idx) => match gi_devices.get(idx as usize).map(|d| d.0) {
-            Some(dev) if dev != 0 => SuppressTarget::Device(dev),
-            _ => SuppressTarget::None,
-        },
+        Source::GameInput(idx) => {
+            if single_pad {
+                // Single-controller K&M + 1 Pad setup: there is no P1 controller to preserve, so
+                // neutralizing all User 0 GameInput readings avoids any virtual/Moonlight COM
+                // wrapper pointer mismatch while keeping `viper_kbm` fully functional.
+                SuppressTarget::AllUser0
+            } else {
+                match gi_devices.get(idx as usize).map(|d| d.0) {
+                    Some(dev) if dev != 0 => SuppressTarget::Device(dev),
+                    _ => SuppressTarget::None,
+                }
+            }
+        }
         Source::GameUser(_) => {
             // Game users 1..=3 are already separate from Player 1 (user 0).
             SuppressTarget::None
         }
         Source::XInput(slot) => {
-            if controller_count <= 1 {
-                if gi_devices.len() == 1 && gi_devices[0].0 != 0 {
-                    SuppressTarget::Device(gi_devices[0].0)
-                } else if let Some([dev]) = p1_devices {
-                    if *dev != 0 {
-                        SuppressTarget::Device(*dev)
-                    } else {
-                        SuppressTarget::AllUser0
-                    }
-                } else {
-                    SuppressTarget::AllUser0
-                }
+            if single_pad {
+                SuppressTarget::AllUser0
             } else if slot == 0 {
                 // Multi-pad setup with P2 explicitly forced to XInput(0): only suppress if User 0
                 // has a single paired device pointer so we never silence a second pad on User 0.
@@ -1228,13 +1233,47 @@ mod tests {
     }
 
     #[test]
+    fn auto_keeps_single_controller_even_when_mirror_marked_player1() {
+        // K&M + 1 Pad: Mirror marks the sole controller Owner::Player1 before blocking engages.
+        // Auto must keep it sticky on every 250ms re-scan with zero 600ms dropouts.
+        let cands = [
+            c(Source::GameInput(0), true, Owner::Player1),
+            c(Source::XInput(0), true, Owner::Player1),
+        ];
+        assert_eq!(
+            pick_auto(&cands, Some(Source::GameInput(0)), false, 1),
+            Some(Source::GameInput(0)),
+            "sticky single pad must never drop inside grace window"
+        );
+        assert_eq!(
+            pick_auto(&cands, Some(Source::GameInput(0)), true, 1),
+            Some(Source::GameInput(0)),
+        );
+        // Even if XInput(0) showed a newer timestamp than GameInput(0), keep GameInput(0) in 1-pad mode.
+        let mut xi = c(Source::XInput(0), true, Owner::Player1);
+        xi.active_ms = 500;
+        let cands_b = [c(Source::GameInput(0), true, Owner::Player1), xi];
+        assert_eq!(
+            pick_auto(&cands_b, Some(Source::GameInput(0)), false, 1),
+            Some(Source::GameInput(0)),
+        );
+    }
+
+    #[test]
     fn suppress_target_respects_toggle_active_menu_and_keyboard() {
         let devs = [(0x1000, Make::Xbox)];
         let p1 = [0x1000];
-        // Active K&M + 1 Pad -> suppresses device 0x1000.
+        // Active K&M + 1 Pad -> AllUser0 (immune to Moonlight/Vodka COM wrapper pointer mismatches).
         assert_eq!(
             resolve_suppress_target(true, true, false, false, Some(Source::GameInput(0)), &devs, Some(&p1), 1),
-            SuppressTarget::Device(0x1000),
+            SuppressTarget::AllUser0,
+        );
+        assert!(should_neutralize_entry(SuppressTarget::AllUser0, 0x9999));
+        // Even after a Moonlight reconnect left a stale pointer in gi_devices (len 2) while only 1 pad is live:
+        let devs_reconnected = [(0x1000, Make::Other), (0x2000, Make::Other)];
+        assert_eq!(
+            resolve_suppress_target(true, true, false, false, Some(Source::GameInput(1)), &devs_reconnected, Some(&[0x2000]), 1),
+            SuppressTarget::AllUser0,
         );
         // Toggle off -> None.
         assert_eq!(
@@ -1295,15 +1334,14 @@ mod tests {
             resolve_suppress_target(true, true, false, false, Some(Source::GameUser(1)), &devs2, Some(&[0x3000]), 2),
             SuppressTarget::None,
         );
-        // K&M + 1 Pad via XInput(0): resolves to the single GameInput device pointer if known.
+        // K&M + 1 Pad via XInput(0): AllUser0 regardless of whether gi_devices has scanned yet.
         assert_eq!(
             resolve_suppress_target(true, true, false, false, Some(Source::XInput(0)), &devs1, Some(&[0x3000]), 1),
-            SuppressTarget::Device(0x3000),
+            SuppressTarget::AllUser0,
         );
-        // K&M + 1 Pad via XInput(0) before GameInput scan populates `gi_devices`: uses p1_devices, or AllUser0.
         assert_eq!(
             resolve_suppress_target(true, true, false, false, Some(Source::XInput(0)), &[], Some(&[0x5000]), 1),
-            SuppressTarget::Device(0x5000),
+            SuppressTarget::AllUser0,
         );
         assert_eq!(
             resolve_suppress_target(true, true, false, false, Some(Source::XInput(0)), &[], None, 1),

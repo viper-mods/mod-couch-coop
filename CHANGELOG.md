@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.1.11
+
+- **Fixed: 1-controller + Keyboard & Mouse reliability (`Auto` + virtual/Moonlight controllers).**
+  - Fixed a bug in `Auto` mode where `Mirror` marking the sole controller as Player 1's before
+    blocking engaged caused `Auto` to drop the sticky pad for 600 ms every 250 ms re-scan.
+  - When only 1 controller is connected (K&M + 1 Pad), **Block P2 Pad from P1** now neutralizes
+    all User 0 GameInput readings inside `Pad_Update` (`AllUser0`) instead of matching only a
+    single cached pointer — preventing virtual/Moonlight/Vodka GameInput wrapper or reconnect
+    pointer mismatches while keeping `viper_kbm` working normally (2-controller setups still
+    target only P2's exact device pointer so P1's controller stays untouched).
+- **Improved: `P2 Input` menu cycling & live `Block P2 Pad from P1` status.**
+  - `P2 Input` now skips disconnected slots and cycles only through `Auto`, currently connected
+    controllers, and `Keyboard (IJKL)` (instead of 13 slots with empty ghost controllers).
+  - Renamed `Auto` label to **`Auto (2nd pad, or only pad for K&M)`** so 1-pad K&M players know
+    they don't need 2 controllers.
+  - **Block P2 Pad from P1** now displays live status right on the menu row (e.g.
+    `On (blocking Controller #1 (pad))`, `On (will block Controller #1 (pad))`,
+    `On (P2 is Keyboard)`, `On (waiting for pad)`, or `Off`) and updates immediately when `P2 Input`
+    is changed while Co-op is already running.
+
 ## v0.1.10
 
 - **New: "Block P2 Pad from P1" toggle (Keyboard & Mouse + 1 Controller).** When Player 1 uses
