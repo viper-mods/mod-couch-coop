@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.1.12
+
+- **Fixed: Keyboard (WASD) bleeding into Player 2 in 1-controller + Keyboard & Mouse mode.**
+  - On Vodka / LARP / VIctory / Darner, `Controller #1 (GameInput)` (`Make::Unknown`) is the
+    runtime's virtual merged pad that also injects WASD keyboard-to-gamepad fallback whenever the
+    controller stick is centered, causing Player 1's keyboard movement to steer Player 2 too.
+  - In single-controller (`controllers <= 1`) setups, **`Auto`** now prefers **`XInput controller 1`**
+    over **`Controller #1 (GameInput)`** whenever XInput is connected (upgrading immediately from
+    any sticky `GameInput` selection), while keeping **`AllUser0`** P1 pad suppression active —
+    giving 100% independent Player 1 (K&M) and Player 2 (controller) movement with zero keyboard
+    bleed. Native DualSense (GameInput-only, no XInput) still falls back cleanly to `GameInput`,
+    and 2-controller setups are unchanged.
+  - Renamed `Make::Unknown` label from `(pad)` to `(GameInput)` so `Controller #1 (GameInput)` is
+    clearly distinguished from `XInput controller 1` in the `P2 Input` menu.
+
 ## v0.1.11
 
 - **Fixed: 1-controller + Keyboard & Mouse reliability (`Auto` + virtual/Moonlight controllers).**

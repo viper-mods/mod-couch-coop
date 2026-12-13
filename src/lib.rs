@@ -3264,6 +3264,18 @@ mod tests {
         assert_eq!(st.last_p1_block_target, SuppressTarget::Device(0xBEEF));
         assert_eq!(st.p1_block_detail(), "On (blocking Controller #2 (PlayStation))");
 
+        // Switch back to Auto with XInput(0) selected on a 1-pad K&M setup (Vodka / Moonlight):
+        // suppression uses AllUser0 and detail names XInput controller 1 clearly.
+        st.input_mode = P2InputMode::Auto;
+        st.pad_source = Some(Source::XInput(0));
+        st.last_p2_source = Some(Source::XInput(0));
+        st.pads.gi_devices.truncate(1);
+        st.pads.p1_devices = Some(vec![0xCAFE]);
+        st.pads.last_controller_count = 1;
+        sync_p1_block(&mut st, false);
+        assert_eq!(st.last_p1_block_target, SuppressTarget::AllUser0);
+        assert_eq!(st.p1_block_detail(), "On (blocking XInput controller 1)");
+
         // Disable toggle -> stays released and shows Off.
         st.block_p2_from_p1 = false;
         sync_p1_block(&mut st, false);

@@ -73,7 +73,7 @@ impl Make {
             Make::Xbox => "Xbox",
             Make::PlayStation => "PlayStation",
             Make::Other => "pad",
-            Make::Unknown => "pad",
+            Make::Unknown => "GameInput",
         }
     }
 }
@@ -103,23 +103,44 @@ pub struct Cand {
 
 /// Auto mode: Player 2's device.
 ///
-/// `sticky` (the device Auto chose before) is kept while it is connected; while it is missing and
-/// `sticky_lost` is false (inside the grace time) nothing else is picked, so one missed read never
-/// hands Player 2 player 1's pad. Otherwise, in order: a GameInput device that isn't player 1's, a
-/// second game user's pad, XInput slots 2-4 (unless known to be player 1's), XInput slot 1 when
-/// known not to be player 1's, and, when only one controller is there at all (player 1 on mouse and
-/// keyboard), that controller.
+/// * **Single controller (`controllers <= 1`, Keyboard & Mouse + 1 Pad)**: prefers `XInput(0)`
+///   whenever connected — on Windows runtimes (Vodka / LARP / VIctory / Darner), `GameInput(0)` is
+///   a virtual merged pad that also feeds WASD keyboard-to-gamepad fallback when the controller
+///   stick is centered, whereas `XInput(0)` reads only the physical/Moonlight controller with zero
+///   keyboard bleed-through. Native DualSense (no XInput) still falls back cleanly to `GameInput`.
+/// * **Multiple controllers (`controllers >= 2`)**: keeps `sticky` while connected (and holds off
+///   during the drop grace window so one missed read never hands Player 2 player 1's pad).
+///   Otherwise, in order: a GameInput device that isn't player 1's, a second game user's pad,
+///   XInput slots 2-4 (unless known to be player 1's), and XInput slot 1 when known not to be
+///   player 1's.
 pub fn pick_auto(cands: &[Cand], sticky: Option<Source>, sticky_lost: bool, controllers: usize) -> Option<Source> {
-    // When only one controller is connected (Keyboard & Mouse + 1 Pad), GTA VI also routes that
-    // single controller to User 0 before blocking engages, so Mirror marks it `Owner::Player1`.
-    // Never disqualify or drop the only controller on that basis.
-    let eligible = |c: &Cand| c.connected && (controllers <= 1 || c.owner != Owner::Player1);
+    if controllers <= 1 {
+        if cands.iter().any(|c| c.source == Source::XInput(0) && c.connected) {
+            return Some(Source::XInput(0));
+        }
+        if let Some(s) = sticky {
+            if cands.iter().any(|c| c.source == s && c.connected) {
+                return Some(s);
+            } else if !sticky_lost {
+                return None;
+            }
+        }
+        return cands
+            .iter()
+            .filter(|c| c.connected && matches!(c.source, Source::GameInput(_) | Source::XInput(0)))
+            .fold(None::<&Cand>, |b, c| match b {
+                Some(b) if b.active_ms >= c.active_ms => Some(b),
+                _ => Some(c),
+            })
+            .map(|c| c.source);
+    }
+
+    let eligible = |c: &Cand| c.connected && c.owner != Owner::Player1;
     if let Some(s) = sticky {
         if let Some(c) = cands.iter().find(|c| c.source == s && eligible(c)) {
-            // In multi-pad setups, a pad that never showed input (a runtime's keyboard stand-in
-            // pad, say) gives way to one that does.
-            let livelier = controllers > 1
-                && cands.iter().any(|o| o.source != s && eligible(o) && o.active_ms > c.active_ms && c.active_ms == 0);
+            // A pad that never showed input (a runtime's keyboard stand-in pad, say) gives way to
+            // one that does.
+            let livelier = cands.iter().any(|o| o.source != s && eligible(o) && o.active_ms > c.active_ms && c.active_ms == 0);
             if !livelier {
                 return Some(s);
             }
@@ -142,11 +163,12 @@ pub fn pick_auto(cands: &[Cand], sticky: Option<Source>, sticky_lost: bool, cont
         .or_else(|| best(&|c| matches!(c.source, Source::GameUser(1..=3))))
         .or_else(|| best(&|c| matches!(c.source, Source::XInput(1..=3)) && c.owner != Owner::Player1))
         .or_else(|| best(&|c| c.source == Source::XInput(0) && c.owner == Owner::NotPlayer1))
-        .or_else(|| {
-            (controllers <= 1)
-                .then(|| best(&|c| matches!(c.source, Source::GameInput(_) | Source::XInput(0))))
-                .flatten()
-        })
+}
+
+/// Physical controller count from connected GameInput and XInput readings: a single physical
+/// controller often appears on both APIs at once, so take `max` rather than summing.
+pub fn count_controllers(gi_connected: usize, xi_connected: usize) -> usize {
+    gi_connected.max(xi_connected)
 }
 
 /// Whether a pad shows input.
@@ -632,7 +654,7 @@ impl Pads {
                 active_ms: self.xi_active[i as usize],
             });
         }
-        let controllers = gi_count.max(xi_count);
+        let controllers = count_controllers(gi_count, xi_count);
         self.last_controller_count = controllers;
         (out, controllers)
     }
@@ -1123,9 +1145,13 @@ mod tests {
         assert_eq!(pick_auto(&cands, None, true, 2), None);
         let cands = [c(Source::XInput(0), true, Owner::Unknown), c(Source::XInput(1), true, Owner::Unknown)];
         assert_eq!(pick_auto(&cands, None, true, 2), Some(Source::XInput(1)));
-        // Only one controller (player 1 on mouse and keyboard): that one.
+        // Only one controller (player 1 on mouse and keyboard): prefers XInput(0) over GameInput(0)
+        // when XInput(0) is connected (avoids runtime keyboard-fallback bleed into GameInput(0)).
         let cands = [c(Source::GameInput(0), true, Owner::Player1), c(Source::XInput(0), true, Owner::Player1)];
-        assert_eq!(pick_auto(&cands, None, true, 1), Some(Source::GameInput(0)));
+        assert_eq!(pick_auto(&cands, None, true, 1), Some(Source::XInput(0)));
+        // Single DualSense visible only on GameInput (XInput disconnected): picks GameInput(0).
+        let cands_gi_only = [c(Source::GameInput(0), true, Owner::Player1), c(Source::XInput(0), false, Owner::Unknown)];
+        assert_eq!(pick_auto(&cands_gi_only, None, true, 1), Some(Source::GameInput(0)));
     }
 
     #[test]
@@ -1197,6 +1223,8 @@ mod tests {
     fn makes_by_vendor() {
         assert_eq!(Make::from_vendor(0x054C), Make::PlayStation);
         assert_eq!(Make::from_vendor(0x045E), Make::Xbox);
+        assert_eq!(Make::from_vendor(0), Make::Unknown);
+        assert_eq!(Source::GameInput(0).label(Some(Make::Unknown)), "Controller #1 (GameInput)");
         assert_eq!(Source::GameInput(1).label(Some(Make::PlayStation)), "Controller #2 (PlayStation)");
         assert_eq!(Source::XInput(0).label(None), "XInput controller 1");
     }
@@ -1234,27 +1262,64 @@ mod tests {
 
     #[test]
     fn auto_keeps_single_controller_even_when_mirror_marked_player1() {
-        // K&M + 1 Pad: Mirror marks the sole controller Owner::Player1 before blocking engages.
-        // Auto must keep it sticky on every 250ms re-scan with zero 600ms dropouts.
-        let cands = [
+        // 1 physical controller visible on both GameInput(0) (runtime merged pad) and XInput(0):
+        // controller count is 1 (never double-counted as 2!), Auto picks/upgrades to XInput(0)
+        // so P1's WASD keyboard fallback never bleeds into P2, and suppression stays AllUser0.
+        assert_eq!(count_controllers(1, 1), 1);
+        assert_eq!(count_controllers(1, 0), 1);
+        assert_eq!(count_controllers(2, 1), 2);
+        assert_eq!(count_controllers(1, 2), 2);
+
+        let cands_both = [
             c(Source::GameInput(0), true, Owner::Player1),
             c(Source::XInput(0), true, Owner::Player1),
         ];
         assert_eq!(
-            pick_auto(&cands, Some(Source::GameInput(0)), false, 1),
-            Some(Source::GameInput(0)),
-            "sticky single pad must never drop inside grace window"
+            pick_auto(&cands_both, None, true, count_controllers(1, 1)),
+            Some(Source::XInput(0)),
+            "1-pad setup prefers XInput(0) over keyboard-merged GameInput(0)"
+        );
+        // Even if sticky was previously GameInput(0), immediately upgrades to XInput(0).
+        assert_eq!(
+            pick_auto(&cands_both, Some(Source::GameInput(0)), false, 1),
+            Some(Source::XInput(0)),
+        );
+        // Even AFTER AllUser0 blocking makes gi_mirror report Owner::NotPlayer1, still keeps XInput(0)!
+        let cands_after_block = [
+            c(Source::GameInput(0), true, Owner::NotPlayer1),
+            c(Source::XInput(0), true, Owner::NotPlayer1),
+        ];
+        assert_eq!(
+            pick_auto(&cands_after_block, Some(Source::XInput(0)), false, 1),
+            Some(Source::XInput(0)),
         );
         assert_eq!(
-            pick_auto(&cands, Some(Source::GameInput(0)), true, 1),
-            Some(Source::GameInput(0)),
+            resolve_suppress_target(
+                true,
+                true,
+                false,
+                false,
+                Some(Source::XInput(0)),
+                &[(0x1000, Make::Unknown)],
+                Some(&[0x1000]),
+                count_controllers(1, 1),
+            ),
+            SuppressTarget::AllUser0,
         );
-        // Even if XInput(0) showed a newer timestamp than GameInput(0), keep GameInput(0) in 1-pad mode.
-        let mut xi = c(Source::XInput(0), true, Owner::Player1);
-        xi.active_ms = 500;
-        let cands_b = [c(Source::GameInput(0), true, Owner::Player1), xi];
+
+        // Single DualSense visible ONLY on GameInput (XInput(0) disconnected): stays sticky on
+        // GameInput(0) even when Mirror marked Owner::Player1 (zero 600ms dropouts).
+        let cands_gi_only = [
+            c(Source::GameInput(0), true, Owner::Player1),
+            c(Source::XInput(0), false, Owner::Unknown),
+        ];
         assert_eq!(
-            pick_auto(&cands_b, Some(Source::GameInput(0)), false, 1),
+            pick_auto(&cands_gi_only, Some(Source::GameInput(0)), false, count_controllers(1, 0)),
+            Some(Source::GameInput(0)),
+            "sticky single GameInput-only pad must never drop inside grace window"
+        );
+        assert_eq!(
+            pick_auto(&cands_gi_only, Some(Source::GameInput(0)), true, 1),
             Some(Source::GameInput(0)),
         );
     }
