@@ -51,13 +51,13 @@ mod melee;
 mod pads;
 mod police;
 mod reticle;
-use pads::{pick_auto, Claim, Pads, Source};
+use pads::{pick_auto, Claim, HookInstall, Pads, Source, SuppressTarget};
 use police::{Crime, PoliceModels};
 use reticle::{Mark, Reticle};
 
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.8";
+const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // Verified GTA VI 1.0.2.1 protagonist model hashes & secondary player ped native.
 const JASON_MODEL: Model = Model::from_hash(0xFBF1_DAE4_1545_B75D);
@@ -159,14 +159,15 @@ const DEFAULT_TETHER_IDX: usize = 1; // 40m
 const PAGE_MAIN: u32 = 0;
 const ROW_COOP_ACTIVE: usize = 0;
 const ROW_P2_INPUT: usize = 1;
-const ROW_CAMERA_MODE: usize = 2;
-const ROW_HEALTH_MODE: usize = 3;
-const ROW_FRIENDLY_FIRE: usize = 4;
-const ROW_AUTO_BOARD: usize = 5;
-const ROW_TETHER_DIST: usize = 6;
-const ROW_CYCLE_WEAPON: usize = 7;
-const ROW_TELEPORT_P2: usize = 8;
-const ROW_STATUS: usize = 9;
+const ROW_BLOCK_P2_FROM_P1: usize = 2;
+const ROW_CAMERA_MODE: usize = 3;
+const ROW_HEALTH_MODE: usize = 4;
+const ROW_FRIENDLY_FIRE: usize = 5;
+const ROW_AUTO_BOARD: usize = 6;
+const ROW_TETHER_DIST: usize = 7;
+const ROW_CYCLE_WEAPON: usize = 8;
+const ROW_TELEPORT_P2: usize = 9;
+const ROW_STATUS: usize = 10;
 
 // ---------------------------------------------------------------------------
 // Configuration Enums
@@ -734,6 +735,97 @@ fn seed_missing_keybindings_toml(existing: &str) -> Option<String> {
     Some(cfg.to_toml())
 }
 
+/// Reads `[mod] block_p2_from_p1` from a `mods/viper_couch_coop.toml` snapshot.
+fn parse_block_p2_from_toml(text: &str) -> Option<bool> {
+    let (cfg, _) = Config::parse(text);
+    cfg.get_bool("mod.block_p2_from_p1").and_then(|r| r.ok())
+}
+
+/// Updates `[mod] block_p2_from_p1` in `mods/viper_couch_coop.toml`, preserving existing `[keys]`
+/// and other `[mod]` settings.
+fn write_block_p2_to_toml(existing: &str, enabled: bool) -> String {
+    let (mut cfg, _) = Config::parse(existing);
+    cfg.set("mod.block_p2_from_p1", if enabled { "true" } else { "false" });
+    cfg.to_toml()
+}
+
+/// Combines `[mod] block_p2_from_p1` (TOML) and `couch_coop.block_p2_from_p1` (store).
+/// An explicit TOML setting takes priority so power-user edits work; otherwise the saved store
+/// value is used (default `false`).
+fn resolve_block_p2_setting(toml_value: Option<bool>, store_value: Option<bool>) -> bool {
+    toml_value.or(store_value).unwrap_or(false)
+}
+
+/// Determines the effective controller `Source` owned by Player 2 for P1-suppression matching,
+/// preserving the sticky/claimed device across single dropped wireless reads so suppression never
+/// flickers.
+fn effective_p2_source(
+    mode: P2InputMode,
+    live_source: Option<Source>,
+    sticky_source: Option<Source>,
+    claimed: Option<Source>,
+) -> Option<Source> {
+    match mode {
+        P2InputMode::Keyboard => None,
+        P2InputMode::Device(src) => Some(src),
+        P2InputMode::Auto => live_source.or(claimed).or(sticky_source),
+    }
+}
+
+fn read_block_p2_in_dir(base_dir: &[u16]) -> Option<bool> {
+    if base_dir.is_empty() {
+        return None;
+    }
+    let toml_path = sys::WidePath::join(&[base_dir], "mods\\viper_couch_coop.toml");
+    let bytes = sys::read_file(&toml_path, 64 * 1024)?;
+    let text = core::str::from_utf8(&bytes).ok()?;
+    parse_block_p2_from_toml(text)
+}
+
+fn read_block_p2_toml() -> Option<bool> {
+    let dir = sys::exe_dir();
+    if dir.is_empty() {
+        return None;
+    }
+    if let Some(v) = read_block_p2_in_dir(&dir) {
+        return Some(v);
+    }
+    let parent = parent_wide_dir(&dir)?;
+    let parent_dll = sys::WidePath::join(&[&parent], "mods\\viper_couch_coop.dll");
+    sys::file_attributes(&parent_dll)?;
+    read_block_p2_in_dir(&parent)
+}
+
+fn save_block_p2_in_dir(base_dir: &[u16], enabled: bool) {
+    if base_dir.is_empty() {
+        return;
+    }
+    let mods_dir = sys::WidePath::join(&[base_dir], "mods");
+    if sys::file_attributes(&mods_dir).is_none() {
+        return;
+    }
+    let toml_path = sys::WidePath::join(&[base_dir], "mods\\viper_couch_coop.toml");
+    let existing = sys::read_file(&toml_path, 64 * 1024)
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .unwrap_or_default();
+    let updated = write_block_p2_to_toml(&existing, enabled);
+    let _ = sys::write_file_atomic(&toml_path, updated.as_bytes());
+}
+
+fn save_block_p2_toml(enabled: bool) {
+    let dir = sys::exe_dir();
+    if dir.is_empty() {
+        return;
+    }
+    save_block_p2_in_dir(&dir, enabled);
+    if let Some(parent) = parent_wide_dir(&dir) {
+        let parent_dll = sys::WidePath::join(&[&parent], "mods\\viper_couch_coop.dll");
+        if sys::file_attributes(&parent_dll).is_some() {
+            save_block_p2_in_dir(&parent, enabled);
+        }
+    }
+}
+
 fn parent_wide_dir(dir: &[u16]) -> Option<Vec<u16>> {
     let mut len = dir.len();
     while len > 0 && (dir[len - 1] == b'\\' as u16 || dir[len - 1] == b'/' as u16) {
@@ -786,6 +878,9 @@ fn ensure_launcher_keybindings_seeded() {
 struct State {
     active: bool,
     input_mode: P2InputMode,
+    block_p2_from_p1: bool,
+    toml_block_p2_from_p1: Option<bool>,
+    last_p1_block_target: SuppressTarget,
     camera_mode: CameraMode,
     health_mode: HealthMode,
     friendly_fire: bool,
@@ -876,6 +971,9 @@ impl State {
         Self {
             active: false,
             input_mode: P2InputMode::Auto,
+            block_p2_from_p1: false,
+            toml_block_p2_from_p1: None,
+            last_p1_block_target: SuppressTarget::None,
             camera_mode: CameraMode::DynamicShared,
             health_mode: HealthMode::AutoRevive,
             friendly_fire: false,
@@ -987,16 +1085,22 @@ impl State {
                 self.tether_idx = v as usize;
             }
         }
+        self.block_p2_from_p1 = resolve_block_p2_setting(
+            self.toml_block_p2_from_p1.or_else(read_block_p2_toml),
+            store.get_bool("couch_coop.block_p2_from_p1"),
+        );
     }
 
     fn save_settings(&self, g: &Game<'_>) {
         let store = g.store();
         let _ = store.set("couch_coop.input_mode", self.input_mode.as_idx());
+        let _ = store.set("couch_coop.block_p2_from_p1", self.block_p2_from_p1);
         let _ = store.set("couch_coop.camera_mode", self.camera_mode.as_idx());
         let _ = store.set("couch_coop.health_mode", self.health_mode.as_idx());
         let _ = store.set("couch_coop.friendly_fire", self.friendly_fire);
         let _ = store.set("couch_coop.auto_board", self.auto_board);
         let _ = store.set("couch_coop.tether_idx", self.tether_idx as i64);
+        save_block_p2_toml(self.block_p2_from_p1);
     }
 
     fn status_summary(&self) -> String {
@@ -1015,7 +1119,41 @@ impl State {
         } else {
             String::from("Spawning P2...")
         };
-        format!("{pad_str} · {p2_str}")
+        let block_tag = if self.block_p2_from_p1 && self.last_p1_block_target != SuppressTarget::None {
+            " · P1 blocked"
+        } else {
+            ""
+        };
+        format!("{pad_str} · {p2_str}{block_tag}")
+    }
+}
+
+/// Synchronizes the `Pad_Update` P1-suppression hook with the current co-op / menu / P2 pad state.
+fn sync_p1_block(st: &mut State, menu_open: bool) {
+    if st.block_p2_from_p1 && !pads::p1_block_hook_installed() {
+        let _ = pads::install_p1_block_hook();
+    }
+    let p2_src = effective_p2_source(st.input_mode, st.last_p2_source, st.pad_source, st.claimed);
+    let controllers = st
+        .pads
+        .last_controller_count
+        .max(st.pads.gi_devices.len())
+        .max(st.pads.p1_devices.as_ref().map_or(0, |v| v.len()));
+    let target = pads::resolve_suppress_target(
+        st.block_p2_from_p1,
+        st.active,
+        menu_open,
+        st.input_mode == P2InputMode::Keyboard,
+        p2_src,
+        &st.pads.gi_devices,
+        st.pads.p1_devices.as_deref(),
+        controllers,
+    );
+    pads::set_p1_block_target(target);
+    if target != st.last_p1_block_target {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        viper::log!("couch-coop: P1 pad block {:?} -> {:?}", st.last_p1_block_target, target);
+        st.last_p1_block_target = target;
     }
 }
 
@@ -1054,7 +1192,9 @@ fn read_p2_controls(st: &mut State, now_ms: u64) -> P2Controls {
     if st.input_mode == P2InputMode::Keyboard && win32::focused_window().is_none() {
         return P2Controls::default();
     }
-    if st.input_mode != P2InputMode::Keyboard && now_ms.saturating_sub(st.pad_scan_ms) >= PAD_SCAN_MS {
+    if st.input_mode != P2InputMode::Keyboard
+        && (st.pad_scan_ms == 0 || now_ms.saturating_sub(st.pad_scan_ms) >= PAD_SCAN_MS)
+    {
         st.pad_scan_ms = now_ms;
         st.pads.scan();
     }
@@ -1599,15 +1739,22 @@ fn start_coop(g: &Game<'_>, st: &mut State) -> Result<()> {
     st.last_spawn_try_ms = 0;
     st.reset_drive();
     let now = g.now_ms();
+    sync_p1_block(st, bus::any_menu_blocking(now));
     let _ = ensure_p2_ped(g, st, now);
     let _ = g.notify("Couch Co-op active! Player 2 joined.");
-    viper::log!("couch-coop: started (input={:?}, cam={:?})", st.input_mode, st.camera_mode);
+    viper::log!(
+        "couch-coop: started (input={:?}, cam={:?}, block_p2_from_p1={})",
+        st.input_mode,
+        st.camera_mode,
+        st.block_p2_from_p1
+    );
     Ok(())
 }
 
 /// Stops Couch Co-op mode and cleans up scripted cam, blips, and spawned P2 ped.
 fn stop_coop(g: &Game<'_>, st: &mut State, silent: bool, instant_cam: bool) {
     st.active = false;
+    sync_p1_block(st, false);
     release_shared_camera(g, st, if instant_cam { 0 } else { CAM_BLEND_OUT_MS });
 
     if let Some(b) = st.p2_blip.take() {
@@ -1666,6 +1813,7 @@ fn coop_tick(g: &Game<'_>, st: &mut State) -> Result<()> {
     let stick_idle_ms = if st.stick_idle_since_ms == 0 { 0 } else { now_ms - st.stick_idle_since_ms };
     st.last_p2_connected = controls.connected;
     st.last_p2_source = controls.source;
+    sync_p1_block(st, menu_open);
 
     // Update rising edges (only when no mod menu is open so Start/buttons don't clash).
     let rising = if menu_open {
@@ -2373,13 +2521,15 @@ fn log_p2_diag(g: &Game<'_>, st: &mut State, p2: &Ped<'_>, p2_pos: Vec3, c: &P2C
     );
     st.ticks = 0;
     viper::log!(
-        "couch-coop: pads gi={:?} p1={:?} src={:?} claimed={:?} ambiguous={} wanted={}",
+        "couch-coop: pads gi={:?} p1={:?} src={:?} claimed={:?} ambiguous={} wanted={} p1_block={:?} blocked_reads={}",
         st.pads.gi_devices.iter().map(|d| d.1).collect::<Vec<_>>(),
         st.pads.p1_devices.as_ref().map(|v| v.len()),
         st.pad_source,
         st.claimed,
         st.auto_ambiguous,
         g.player().and_then(|p| p.wanted_level()).unwrap_or(99),
+        st.last_p1_block_target,
+        pads::p1_block_neutralized_count(),
     );
 }
 
@@ -2403,6 +2553,8 @@ impl CoopMenu {
             Row::action("P2 Input")
                 .detail(st.input_mode.label(&st.pads))
                 .description("Auto takes the first controller that isn't Player 1's (Xbox, PlayStation or any other pad). Or pick one, or Keyboard (IJKL + U/O/H/P)."),
+            Row::toggle("Block P2 Pad from P1", st.block_p2_from_p1)
+                .description("Stops P2's controller from also controlling P1 (for Keyboard & Mouse + 1 Pad, or 2-pad setups where both pads drive P1). Keeps K&M and P1's own pad working."),
             Row::action("Camera Mode")
                 .detail(st.camera_mode.label())
                 .description("Dynamic Shared frames both players San Andreas-style; Follow P1 keeps native cam."),
@@ -2461,6 +2613,15 @@ impl MenuHandler for CoopMenu {
                             stop_coop(g, &mut st, false, false);
                         }
                     }
+                    ROW_BLOCK_P2_FROM_P1 => {
+                        st.block_p2_from_p1 = on;
+                        st.toml_block_p2_from_p1 = Some(on);
+                        if on && pads::install_p1_block_hook() == HookInstall::Failed {
+                            let _ = g.notify("Block P2 Pad from P1 isn't supported on this game build.");
+                        }
+                        sync_p1_block(&mut st, true);
+                        st.save_settings(g);
+                    }
                     ROW_FRIENDLY_FIRE => {
                         st.friendly_fire = on;
                         if let Some(h) = st.p2_handle {
@@ -2486,6 +2647,8 @@ impl MenuHandler for CoopMenu {
                         st.edges.reset();
                         st.pad_source = None;
                         st.claimed = None;
+                        st.last_p2_source = None;
+                        sync_p1_block(&mut st, true);
                         st.save_settings(g);
                     }
                     ROW_CAMERA_MODE => {
@@ -2572,7 +2735,11 @@ fn register(m: &mut Mod) {
     // Startup: seed TOML keybind, load persisted settings, and start 30 Hz poll/control loop.
     // Off-by-default test hook: `[mod] p2_test_input = true` drives Player 2 from
     // `mods\viper_couch_coop.p2pad` and logs what P2's ped does.
-    state.borrow_mut().test_input = m.setting_bool("p2_test_input").unwrap_or(false);
+    {
+        let mut st = state.borrow_mut();
+        st.test_input = m.setting_bool("p2_test_input").unwrap_or(false);
+        st.toml_block_p2_from_p1 = m.setting_bool("block_p2_from_p1");
+    }
 
     let st_start = state.clone();
     m.on_start(move |g| {
@@ -2580,6 +2747,9 @@ fn register(m: &mut Mod) {
         {
             let mut st = st_start.borrow_mut();
             st.load_settings(g);
+            if st.block_p2_from_p1 {
+                let _ = pads::install_p1_block_hook();
+            }
             if let Some(old) = st.tick_task.take() {
                 g.cancel(old);
             }
@@ -2595,13 +2765,14 @@ fn register(m: &mut Mod) {
         Ok(())
     });
 
-    // Hot-reload / shutdown cleanup: release cam, remove blip, delete spawned P2 ped.
+    // Hot-reload / shutdown cleanup: release cam, remove blip, delete spawned P2 ped, restore hook.
     m.on_unload(move |g| {
         let mut st = state.borrow_mut();
         if let Some(task) = st.tick_task.take() {
             g.cancel(task);
         }
         stop_coop(g, &mut st, true, true);
+        pads::uninstall_p1_block_hook();
         Ok(())
     });
 }
@@ -2849,5 +3020,104 @@ mod tests {
         let (cfg2, _) = Config::parse(&updated);
         assert_eq!(cfg2.get("keys.menu"), Some("F7"));
         assert_eq!(cfg2.get("keys.toggle_coop"), Some("Alt+C"));
+    }
+
+    #[test]
+    fn block_p2_from_p1_toml_persistence_and_precedence() {
+        assert_eq!(parse_block_p2_from_toml(""), None);
+        let initial = "[keys]\ntoggle_coop = \"Alt+C\"\n[mod]\np2_test_input = true\n";
+        let on_toml = write_block_p2_to_toml(initial, true);
+        assert_eq!(parse_block_p2_from_toml(&on_toml), Some(true));
+        let (cfg, _) = Config::parse(&on_toml);
+        assert_eq!(cfg.get("keys.toggle_coop"), Some("Alt+C"));
+        assert_eq!(cfg.get_bool("mod.p2_test_input"), Some(Ok(true)));
+
+        let off_toml = write_block_p2_to_toml(&on_toml, false);
+        assert_eq!(parse_block_p2_from_toml(&off_toml), Some(false));
+
+        // Precedence: TOML overrides store, otherwise store wins, default false.
+        assert!(!resolve_block_p2_setting(None, None));
+        assert!(resolve_block_p2_setting(None, Some(true)));
+        assert!(!resolve_block_p2_setting(Some(false), Some(true)));
+        assert!(resolve_block_p2_setting(Some(true), Some(false)));
+    }
+
+    #[test]
+    fn effective_p2_source_and_state_transition_matrix() {
+        // Keyboard mode never yields a pad source to suppress.
+        assert_eq!(
+            effective_p2_source(
+                P2InputMode::Keyboard,
+                Some(Source::GameInput(0)),
+                Some(Source::GameInput(0)),
+                Some(Source::GameInput(0)),
+            ),
+            None,
+        );
+        // Explicit Device mode always yields that device even across dropped reads.
+        assert_eq!(
+            effective_p2_source(P2InputMode::Device(Source::GameInput(1)), None, None, None),
+            Some(Source::GameInput(1)),
+        );
+        // Auto mode uses live -> claimed -> sticky so wireless dropped frames don't flicker.
+        assert_eq!(
+            effective_p2_source(
+                P2InputMode::Auto,
+                None,
+                Some(Source::GameInput(0)),
+                None,
+            ),
+            Some(Source::GameInput(0)),
+        );
+        assert_eq!(
+            effective_p2_source(
+                P2InputMode::Auto,
+                None,
+                Some(Source::GameInput(0)),
+                Some(Source::GameInput(1)),
+            ),
+            Some(Source::GameInput(1)),
+        );
+
+        // End-to-end state transitions via State::status_summary and resolve_suppress_target.
+        let mut st = State::new();
+        st.block_p2_from_p1 = true;
+        st.pads.gi_devices.push((0xCAFE, pads::Make::Xbox));
+        st.pads.p1_devices = Some(vec![0xCAFE]);
+        st.pads.last_controller_count = 1;
+        st.pad_source = Some(Source::GameInput(0));
+        st.last_p2_connected = true;
+        st.last_p2_source = Some(Source::GameInput(0));
+
+        // Co-op inactive -> no suppression.
+        sync_p1_block(&mut st, false);
+        assert_eq!(st.last_p1_block_target, SuppressTarget::None);
+
+        // Co-op active, menu closed -> suppresses 0xCAFE and shows tag in status.
+        st.active = true;
+        sync_p1_block(&mut st, false);
+        assert_eq!(st.last_p1_block_target, SuppressTarget::Device(0xCAFE));
+        assert!(st.status_summary().contains("P1 blocked"));
+
+        // Menu opens -> immediately releases suppression so menus work cleanly.
+        sync_p1_block(&mut st, true);
+        assert_eq!(st.last_p1_block_target, SuppressTarget::None);
+
+        // Menu closes -> re-engages suppression.
+        sync_p1_block(&mut st, false);
+        assert_eq!(st.last_p1_block_target, SuppressTarget::Device(0xCAFE));
+
+        // Switch P2 to Keyboard (IJKL) -> releases suppression immediately.
+        st.input_mode = P2InputMode::Keyboard;
+        st.last_p2_source = None;
+        sync_p1_block(&mut st, false);
+        assert_eq!(st.last_p1_block_target, SuppressTarget::None);
+
+        // Switch back to Auto, then disable toggle -> stays released.
+        st.input_mode = P2InputMode::Auto;
+        st.last_p2_source = Some(Source::GameInput(0));
+        st.block_p2_from_p1 = false;
+        sync_p1_block(&mut st, false);
+        assert_eq!(st.last_p1_block_target, SuppressTarget::None);
     }
 }

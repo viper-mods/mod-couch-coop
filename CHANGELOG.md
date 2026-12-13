@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.1.10
+
+- **New: "Block P2 Pad from P1" toggle (Keyboard & Mouse + 1 Controller).** When Player 1 uses
+  Keyboard & Mouse and Player 2 uses a single controller, GTA VI natively reads that same
+  controller for Player 1 too, moving both Jason and Lucia at once. Turning on **Block P2 Pad
+  from P1** in the Couch Co-op menu (persisted in `mods/viper_couch_coop.toml` and mod storage)
+  stops Player 2's controller from driving Player 1 while keeping Keyboard & Mouse (`viper_kbm`)
+  and Player 1's own controller (in 2-pad setups) working normally. Releases automatically when
+  any mod menu opens, when Couch Co-op is turned off, or when P2 is on Keyboard (IJKL).
+
 ## v0.1.9
 
 - **Fixed: double presses in mod menus.** With several mods installed, one tap of an arrow key,

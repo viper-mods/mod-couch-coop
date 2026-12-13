@@ -267,6 +267,16 @@ const RVA_GAMEINPUT_LOAD: u32 = 0x0592_58A5;
 const RVA_G_GAMEINPUT: u32 = 0x09AB_15E8;
 /// `Pad_Update` (`0x007A_4150`): `lea rcx, [rip + g_InputUsers]` before the user lookup.
 const RVA_USERS_LEA: u32 = 0x007A_41AB;
+/// `Pad_Update` (`0x007A_4150`): direct `call InputDevice_GetGamepadReading` (`0x0221_1B40`).
+/// Stock bytes: `E8 0D D9 A6 01` (`0x007A_422E + 5 + 0x01A6_D90D = 0x0221_1B40`).
+const RVA_PAD_GET_READING_CALL: u32 = 0x007A_422E;
+/// `InputDevice_GetGamepadReading(entry, out_reading)`: reads one paired GameInput device for
+/// `Pad_Update`. Hooking the call site at `RVA_PAD_GET_READING_CALL` intercepts only GTA VI's
+/// `CPadDevice` polling (not `IGameInput::GetCurrentReading`, which Player 2 and VIper's menu
+/// call directly, and not `viper_kbm`'s output hooks on `Pad_SetButton`/`Pad_SetTrigger`).
+const RVA_GET_GAMEPAD_READING: u32 = 0x0221_1B40;
+/// Stock 5-byte `call rel32` instruction at `RVA_PAD_GET_READING_CALL`.
+const STOCK_PAD_GET_READING_CALL: [u8; 5] = [0xE8, 0x0D, 0xD9, 0xA6, 0x01];
 /// The game's input users: user `i` at `+0x2A8 + 0xA0 * i` (up to 4); its paired devices are a
 /// `u32` count at `+0x24` and an array pointer at `+0x28`, 72-byte entries, the IGameInputDevice at
 /// entry `+0x20` (`InputUser_CollectGamepads` `0x0029_90A0`, `InputDevice_GetGamepadReading`
@@ -336,6 +346,8 @@ pub struct Pads {
     pub xi_active: [u64; 4],
     /// Checked vtable entries we may call (GetDevice, GetPreviousReading, GetDeviceInfo).
     can_discover: u8,
+    /// Last controller count observed by `candidates()`.
+    pub last_controller_count: usize,
 }
 
 impl Default for Pads {
@@ -356,6 +368,7 @@ impl Pads {
             user_active: [0; 4],
             xi_active: [0; 4],
             can_discover: 0,
+            last_controller_count: 0,
         }
     }
 
@@ -615,8 +628,388 @@ impl Pads {
                 active_ms: self.xi_active[i as usize],
             });
         }
-        (out, gi_count.max(xi_count))
+        let controllers = gi_count.max(xi_count);
+        self.last_controller_count = controllers;
+        (out, controllers)
     }
+}
+
+// --- Player 1 pad suppression ("Block P2 Pad from P1") ------------------------------------------
+
+/// Which controller reading(s) to neutralize inside GTA VI's `Pad_Update` so Player 2's
+/// controller does not also move Player 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuppressTarget {
+    /// Pass every controller reading straight through to `Pad_Update`.
+    None,
+    /// Neutralize only this specific `IGameInputDevice*` pointer (leaves P1's controller and K&M
+    /// completely untouched).
+    Device(usize),
+    /// Neutralize every device reading inside `Pad_Update` (used only in 1-controller K&M + 1 Pad
+    /// setups when P2 is reading via `XInput(0)` and no `IGameInputDevice*` pointer is known yet).
+    AllUser0,
+}
+
+/// Outcome of installing the `Pad_Update` call-site hook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookInstall {
+    Installed,
+    AlreadyPatched,
+    Failed,
+}
+
+/// Decides which controller (if any) should be suppressed from GTA VI's Player 1 input.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_suppress_target(
+    enabled: bool,
+    coop_active: bool,
+    menu_open: bool,
+    p2_is_keyboard: bool,
+    p2_source: Option<Source>,
+    gi_devices: &[(usize, Make)],
+    p1_devices: Option<&[usize]>,
+    controller_count: usize,
+) -> SuppressTarget {
+    if !enabled || !coop_active || menu_open || p2_is_keyboard {
+        return SuppressTarget::None;
+    }
+    let Some(src) = p2_source else {
+        return SuppressTarget::None;
+    };
+    match src {
+        Source::GameInput(idx) => match gi_devices.get(idx as usize).map(|d| d.0) {
+            Some(dev) if dev != 0 => SuppressTarget::Device(dev),
+            _ => SuppressTarget::None,
+        },
+        Source::GameUser(_) => {
+            // Game users 1..=3 are already separate from Player 1 (user 0).
+            SuppressTarget::None
+        }
+        Source::XInput(slot) => {
+            if controller_count <= 1 {
+                if gi_devices.len() == 1 && gi_devices[0].0 != 0 {
+                    SuppressTarget::Device(gi_devices[0].0)
+                } else if let Some([dev]) = p1_devices {
+                    if *dev != 0 {
+                        SuppressTarget::Device(*dev)
+                    } else {
+                        SuppressTarget::AllUser0
+                    }
+                } else {
+                    SuppressTarget::AllUser0
+                }
+            } else if slot == 0 {
+                // Multi-pad setup with P2 explicitly forced to XInput(0): only suppress if User 0
+                // has a single paired device pointer so we never silence a second pad on User 0.
+                if let Some([dev]) = p1_devices {
+                    if *dev != 0 {
+                        return SuppressTarget::Device(*dev);
+                    }
+                }
+                SuppressTarget::None
+            } else {
+                // Multi-pad XInput 2..4: don't blindly suppress User 0 (Auto / GameInput mode
+                // provides the exact `IGameInputDevice*` when two pads share User 0).
+                SuppressTarget::None
+            }
+        }
+    }
+}
+
+/// Returns `true` when `Pad_Update`'s reading for `entry_dev` (`*(usize*)(entry + 0x20)`) should
+/// be replaced with a neutral zeroed `IGameInputReading`.
+pub fn should_neutralize_entry(target: SuppressTarget, entry_dev: usize) -> bool {
+    match target {
+        SuppressTarget::None => false,
+        SuppressTarget::Device(dev) => dev != 0 && entry_dev == dev,
+        SuppressTarget::AllUser0 => true,
+    }
+}
+
+/// Minimal COM vtable for a synthetic neutral `IGameInputReading`.
+///
+/// Immediately after calling `InputDevice_GetGamepadReading` (`0x0221_1B40`), `Pad_Update` only
+/// invokes two methods on the returned reading:
+/// - slot 22 (`+0xB0`): `GetGamepadState(this, *mut GameInputGamepad) -> u8`
+/// - slot 2 (`+0x10`): `Release(this) -> u32`
+///
+/// Returning a neutral reading (instead of NULL) keeps `Pad_Update`'s `v7 = 1` path running so
+/// `Pad_SetButton` / `Pad_SetTrigger` / `Pad_SetLeftStick` / `Pad_SetRightStick` still execute
+/// every frame — which clears any held P2 state AND keeps `viper_kbm` working for Player 1!
+#[repr(C)]
+struct NeutralVtable {
+    query_interface: unsafe extern "system" fn(usize, usize, *mut usize) -> i32,
+    add_ref: unsafe extern "system" fn(usize) -> u32,
+    release: unsafe extern "system" fn(usize) -> u32,
+    unused: [unsafe extern "system" fn(usize) -> usize; 19],
+    get_gamepad_state: unsafe extern "system" fn(usize, *mut GameInputGamepad) -> u8,
+}
+
+#[repr(C)]
+struct NeutralReading {
+    vtable: *const NeutralVtable,
+}
+
+// SAFETY: `NeutralReading` is immutable static COM metadata with no interior mutability.
+unsafe impl Sync for NeutralReading {}
+
+unsafe extern "system" fn neutral_qi(_this: usize, _riid: usize, out: *mut usize) -> i32 {
+    if !out.is_null() {
+        core::ptr::write(out, 0);
+    }
+    0x8000_4002u32 as i32 // E_NOINTERFACE
+}
+
+unsafe extern "system" fn neutral_add_ref(_this: usize) -> u32 {
+    1
+}
+
+unsafe extern "system" fn neutral_release(_this: usize) -> u32 {
+    1
+}
+
+unsafe extern "system" fn neutral_stub(_this: usize) -> usize {
+    0
+}
+
+unsafe extern "system" fn neutral_get_gamepad_state(
+    _this: usize,
+    out: *mut GameInputGamepad,
+) -> u8 {
+    if !out.is_null() {
+        core::ptr::write(out, GameInputGamepad::default());
+    }
+    1
+}
+
+static NEUTRAL_VTABLE: NeutralVtable = NeutralVtable {
+    query_interface: neutral_qi,
+    add_ref: neutral_add_ref,
+    release: neutral_release,
+    unused: [neutral_stub; 19],
+    get_gamepad_state: neutral_get_gamepad_state,
+};
+
+static NEUTRAL_READING: NeutralReading = NeutralReading {
+    vtable: &NEUTRAL_VTABLE,
+};
+
+const SUPPRESS_MODE_NONE: u8 = 0;
+const SUPPRESS_MODE_DEVICE: u8 = 1;
+const SUPPRESS_MODE_ALL_USER0: u8 = 2;
+
+static SUPPRESS_MODE: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(SUPPRESS_MODE_NONE);
+static SUPPRESS_DEV: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static NEUTRALIZED_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Updates the active suppression target read by the `Pad_Update` hook.
+pub fn set_p1_block_target(target: SuppressTarget) {
+    use core::sync::atomic::Ordering;
+    match target {
+        SuppressTarget::None => {
+            SUPPRESS_MODE.store(SUPPRESS_MODE_NONE, Ordering::Release);
+            SUPPRESS_DEV.store(0, Ordering::Release);
+        }
+        SuppressTarget::Device(dev) => {
+            SUPPRESS_DEV.store(dev, Ordering::Release);
+            SUPPRESS_MODE.store(SUPPRESS_MODE_DEVICE, Ordering::Release);
+        }
+        SuppressTarget::AllUser0 => {
+            SUPPRESS_DEV.store(0, Ordering::Release);
+            SUPPRESS_MODE.store(SUPPRESS_MODE_ALL_USER0, Ordering::Release);
+        }
+    }
+}
+
+/// Number of `Pad_Update` readings neutralized so far (diagnostics).
+pub fn p1_block_neutralized_count() -> u32 {
+    NEUTRALIZED_COUNT.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+mod p1_block_hook {
+    use super::*;
+    use core::ffi::c_void;
+    use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+    use viper_rt::hooks::{self, CallSite, HookStatus};
+
+    const STATE_UNINSTALLED: u8 = 0;
+    const STATE_INSTALLED: u8 = 1;
+    const STATE_ALREADY_PATCHED: u8 = 2;
+    const STATE_FAILED: u8 = 3;
+
+    static HOOK_STATE: AtomicU8 = AtomicU8::new(STATE_UNINSTALLED);
+    static ORIG_GET_GAMEPAD_READING: AtomicUsize = AtomicUsize::new(0);
+    static PATCHED_CALL_BYTES: [AtomicU8; 5] = [
+        AtomicU8::new(0),
+        AtomicU8::new(0),
+        AtomicU8::new(0),
+        AtomicU8::new(0),
+        AtomicU8::new(0),
+    ];
+
+    unsafe extern "system" fn hook_pad_get_gamepad_reading(
+        entry: usize,
+        out_reading: *mut usize,
+    ) -> usize {
+        let mode = SUPPRESS_MODE.load(Ordering::Acquire);
+        if mode != SUPPRESS_MODE_NONE && !out_reading.is_null() {
+            let target = match mode {
+                SUPPRESS_MODE_DEVICE => SuppressTarget::Device(SUPPRESS_DEV.load(Ordering::Acquire)),
+                SUPPRESS_MODE_ALL_USER0 => SuppressTarget::AllUser0,
+                _ => SuppressTarget::None,
+            };
+            let entry_dev = if entry >= 0x10000 {
+                // `entry` is a live 72-byte device entry in `g_InputUsers`; `+0x20` holds its
+                // `IGameInputDevice*`.
+                core::ptr::read_volatile((entry + DEVICE_ENTRY_DEVICE) as *const usize)
+            } else {
+                0
+            };
+            if should_neutralize_entry(target, entry_dev) {
+                NEUTRALIZED_COUNT.fetch_add(1, Ordering::Relaxed);
+                core::ptr::write_volatile(
+                    out_reading,
+                    &NEUTRAL_READING as *const NeutralReading as usize,
+                );
+                return 0;
+            }
+        }
+        let orig_addr = ORIG_GET_GAMEPAD_READING.load(Ordering::Acquire);
+        if orig_addr == 0 {
+            return 0;
+        }
+        let orig: unsafe extern "system" fn(usize, *mut usize) -> usize =
+            core::mem::transmute(orig_addr);
+        orig(entry, out_reading)
+    }
+
+    pub fn install() -> HookInstall {
+        match HOOK_STATE.load(Ordering::Acquire) {
+            STATE_INSTALLED => return HookInstall::Installed,
+            STATE_ALREADY_PATCHED => return HookInstall::AlreadyPatched,
+            STATE_FAILED => return HookInstall::Failed,
+            _ => {}
+        }
+        let base = hooks::game_base();
+        if base == 0 {
+            return HookInstall::Failed;
+        }
+        let size = hooks::game_size();
+        ORIG_GET_GAMEPAD_READING.store(
+            base.wrapping_add(RVA_GET_GAMEPAD_READING as usize),
+            Ordering::Release,
+        );
+        let site = CallSite {
+            call_rva: RVA_PAD_GET_READING_CALL,
+            original_rva: RVA_GET_GAMEPAD_READING,
+            replacement: hook_pad_get_gamepad_reading as *const c_void,
+        };
+        // SAFETY: `base..base+size` is the linked game image; `redirect_with_tail_jumps` verifies
+        // the exact stock `call 0x0221_1B40` bytes (`E8 0D D9 A6 01`) before patching.
+        match unsafe { hooks::redirect_with_tail_jumps(base, size, &[site], &[]) } {
+            Ok(HookStatus::Installed) => {
+                // Record the 5 bytes written at `RVA_PAD_GET_READING_CALL` so `uninstall` can
+                // verify and cleanly restore stock bytes on hot-reload / shutdown.
+                let at = (base + RVA_PAD_GET_READING_CALL as usize) as *const u8;
+                for (i, slot) in PATCHED_CALL_BYTES.iter().enumerate() {
+                    let b = unsafe { core::ptr::read_volatile(at.add(i)) };
+                    slot.store(b, Ordering::Release);
+                }
+                HOOK_STATE.store(STATE_INSTALLED, Ordering::Release);
+                viper::log!(
+                    "couch-coop: P1 pad-block hook installed at {:#010x} -> {:#010x}",
+                    RVA_PAD_GET_READING_CALL,
+                    RVA_GET_GAMEPAD_READING
+                );
+                HookInstall::Installed
+            }
+            Ok(HookStatus::AlreadyPatched) => {
+                HOOK_STATE.store(STATE_ALREADY_PATCHED, Ordering::Release);
+                viper::log!(
+                    "couch-coop: P1 pad-block call site {:#010x} already patched",
+                    RVA_PAD_GET_READING_CALL
+                );
+                HookInstall::AlreadyPatched
+            }
+            Err(e) => {
+                HOOK_STATE.store(STATE_FAILED, Ordering::Release);
+                viper::log!("couch-coop: P1 pad-block hook failed: {e}");
+                HookInstall::Failed
+            }
+        }
+    }
+
+    pub fn uninstall() {
+        set_p1_block_target(SuppressTarget::None);
+        if HOOK_STATE.load(Ordering::Acquire) != STATE_INSTALLED {
+            return;
+        }
+        let base = hooks::game_base();
+        if base == 0 {
+            return;
+        }
+        let size = hooks::game_size();
+        let mut patched = [0u8; 5];
+        for (i, slot) in PATCHED_CALL_BYTES.iter().enumerate() {
+            patched[i] = slot.load(Ordering::Acquire);
+        }
+        // SAFETY: restores the exact verified stock `call 0x0221_1B40` instruction and flushes
+        // the instruction cache.
+        match unsafe {
+            hooks::patch_bytes(
+                base,
+                size,
+                RVA_PAD_GET_READING_CALL,
+                &STOCK_PAD_GET_READING_CALL,
+                &patched,
+                false,
+            )
+        } {
+            Ok(_) => {
+                HOOK_STATE.store(STATE_UNINSTALLED, Ordering::Release);
+                viper::log!(
+                    "couch-coop: P1 pad-block hook restored at {:#010x}",
+                    RVA_PAD_GET_READING_CALL
+                );
+            }
+            Err(e) => {
+                viper::log!("couch-coop: P1 pad-block hook restore failed: {e}");
+            }
+        }
+    }
+
+    pub fn is_installed() -> bool {
+        HOOK_STATE.load(Ordering::Acquire) == STATE_INSTALLED
+    }
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+mod p1_block_hook {
+    use super::HookInstall;
+    pub fn install() -> HookInstall {
+        HookInstall::Installed
+    }
+    pub fn uninstall() {}
+    pub fn is_installed() -> bool {
+        false
+    }
+}
+
+/// Installs the verified `Pad_Update -> InputDevice_GetGamepadReading` hook (idempotent).
+pub fn install_p1_block_hook() -> HookInstall {
+    p1_block_hook::install()
+}
+
+/// Disables suppression and restores the stock `Pad_Update` call site on mod unload.
+pub fn uninstall_p1_block_hook() {
+    p1_block_hook::uninstall()
+}
+
+/// Returns `true` if our `Pad_Update` suppression hook is currently installed.
+pub fn p1_block_hook_installed() -> bool {
+    p1_block_hook::is_installed()
 }
 
 /// Whether player 1's paired-device list tells pads apart: it names some devices but not all of
@@ -801,5 +1194,125 @@ mod tests {
         assert_eq!(Make::from_vendor(0x045E), Make::Xbox);
         assert_eq!(Source::GameInput(1).label(Some(Make::PlayStation)), "Controller #2 (PlayStation)");
         assert_eq!(Source::XInput(0).label(None), "XInput controller 1");
+    }
+
+    #[test]
+    fn neutral_vtable_offsets_and_state_zeroing() {
+        // Pad_Update calls vtable+0xB0 (GetGamepadState, slot 22) and vtable+0x10 (Release, slot 2).
+        assert_eq!(core::mem::offset_of!(NeutralVtable, release), 0x10);
+        assert_eq!(core::mem::offset_of!(NeutralVtable, get_gamepad_state), 0xB0);
+
+        let mut dirty = GameInputGamepad {
+            buttons: 0xFFFF,
+            left_trigger: 1.0,
+            right_trigger: 0.75,
+            left_x: -0.9,
+            left_y: 0.8,
+            right_x: 0.5,
+            right_y: -0.4,
+        };
+        let this = &NEUTRAL_READING as *const NeutralReading as usize;
+        // SAFETY: calling our own static COM vtable slots on a valid stack `GameInputGamepad`.
+        unsafe {
+            let ok = ((*NEUTRAL_READING.vtable).get_gamepad_state)(this, &mut dirty);
+            assert_eq!(ok, 1);
+            assert_eq!(dirty.buttons, 0);
+            assert_eq!(dirty.left_trigger, 0.0);
+            assert_eq!(dirty.right_trigger, 0.0);
+            assert_eq!(dirty.left_x, 0.0);
+            assert_eq!(dirty.left_y, 0.0);
+            assert_eq!(dirty.right_x, 0.0);
+            assert_eq!(dirty.right_y, 0.0);
+            assert_eq!(((*NEUTRAL_READING.vtable).release)(this), 1);
+        }
+    }
+
+    #[test]
+    fn suppress_target_respects_toggle_active_menu_and_keyboard() {
+        let devs = [(0x1000, Make::Xbox)];
+        let p1 = [0x1000];
+        // Active K&M + 1 Pad -> suppresses device 0x1000.
+        assert_eq!(
+            resolve_suppress_target(true, true, false, false, Some(Source::GameInput(0)), &devs, Some(&p1), 1),
+            SuppressTarget::Device(0x1000),
+        );
+        // Toggle off -> None.
+        assert_eq!(
+            resolve_suppress_target(false, true, false, false, Some(Source::GameInput(0)), &devs, Some(&p1), 1),
+            SuppressTarget::None,
+        );
+        // Co-op inactive -> None.
+        assert_eq!(
+            resolve_suppress_target(true, false, false, false, Some(Source::GameInput(0)), &devs, Some(&p1), 1),
+            SuppressTarget::None,
+        );
+        // Mod menu open -> None (never locks out menus).
+        assert_eq!(
+            resolve_suppress_target(true, true, true, false, Some(Source::GameInput(0)), &devs, Some(&p1), 1),
+            SuppressTarget::None,
+        );
+        // P2 using Keyboard (IJKL) -> None.
+        assert_eq!(
+            resolve_suppress_target(true, true, false, true, Some(Source::GameInput(0)), &devs, Some(&p1), 1),
+            SuppressTarget::None,
+        );
+        // No P2 source yet -> None.
+        assert_eq!(
+            resolve_suppress_target(true, true, false, false, None, &devs, Some(&p1), 1),
+            SuppressTarget::None,
+        );
+    }
+
+    #[test]
+    fn suppress_target_matches_p2_gameinput_device_only() {
+        // Two controllers merged into User 0 (e.g. Xbox P1 + DualSense P2): only P2's device
+        // pointer is neutralized; P1's controller passes straight through!
+        let devs = [(0x1111, Make::Xbox), (0x2222, Make::PlayStation)];
+        let p1 = [0x1111, 0x2222];
+        let target = resolve_suppress_target(
+            true,
+            true,
+            false,
+            false,
+            Some(Source::GameInput(1)),
+            &devs,
+            Some(&p1),
+            2,
+        );
+        assert_eq!(target, SuppressTarget::Device(0x2222));
+        assert!(!should_neutralize_entry(target, 0x1111), "P1's pad must stay live");
+        assert!(should_neutralize_entry(target, 0x2222), "P2's pad must be neutralized");
+        assert!(!should_neutralize_entry(SuppressTarget::None, 0x2222));
+        assert!(should_neutralize_entry(SuppressTarget::AllUser0, 0x1111));
+    }
+
+    #[test]
+    fn suppress_target_handles_game_user_and_xinput() {
+        let devs1 = [(0x3000, Make::Xbox)];
+        let devs2 = [(0x3000, Make::Xbox), (0x4000, Make::PlayStation)];
+        // GameUser(1..=3) is already separate from User 0 -> None.
+        assert_eq!(
+            resolve_suppress_target(true, true, false, false, Some(Source::GameUser(1)), &devs2, Some(&[0x3000]), 2),
+            SuppressTarget::None,
+        );
+        // K&M + 1 Pad via XInput(0): resolves to the single GameInput device pointer if known.
+        assert_eq!(
+            resolve_suppress_target(true, true, false, false, Some(Source::XInput(0)), &devs1, Some(&[0x3000]), 1),
+            SuppressTarget::Device(0x3000),
+        );
+        // K&M + 1 Pad via XInput(0) before GameInput scan populates `gi_devices`: uses p1_devices, or AllUser0.
+        assert_eq!(
+            resolve_suppress_target(true, true, false, false, Some(Source::XInput(0)), &[], Some(&[0x5000]), 1),
+            SuppressTarget::Device(0x5000),
+        );
+        assert_eq!(
+            resolve_suppress_target(true, true, false, false, Some(Source::XInput(0)), &[], None, 1),
+            SuppressTarget::AllUser0,
+        );
+        // 2-controller setup with XInput(1) -> does NOT blindly silence User 0.
+        assert_eq!(
+            resolve_suppress_target(true, true, false, false, Some(Source::XInput(1)), &devs2, Some(&[0x3000, 0x4000]), 2),
+            SuppressTarget::None,
+        );
     }
 }
