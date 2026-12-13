@@ -26,3 +26,10 @@ Don't edit `.github/` or `CODEOWNERS`: they come from the VIper template.
 ## License
 
 GPL-3.0-or-later. See `LICENSE`.
+
+## Credits
+
+- **hwayneq** (`@hwayneq`, [Discord](https://discord.com/users/1204043997656645633)) — original Couch Co-op request
+- **Sore But Whole** (`@sore_but_whole`, [Discord](https://discord.com/users/440303294829821953)) — mixed controller testing
+- **cruzz** (`@cruxzzzz`, [Discord](https://discord.com/users/1376090414469091349)) — co-op feedback & testing
+- **Anna (𝕯𝖗𝖆𝖞𝖙𝖍𝖎)** (`@draythianna.com`, [Discord](https://discord.com/users/1076323113899409500), [GitHub](https://github.com/Draythianna)) — controller + K&M testing
